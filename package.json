@@ -1,6 +1,7 @@
 {
   "name": "txfence",
-  "version": "0.1.0",
+  "version": "0.1.1",
+  "mcpName": "io.github.levyflux/txfence",
   "description": "A policy firewall between AI agents and their crypto wallets: spend limits, allowlists, simulation, human approval and a tamper-evident audit log, in front of any signer.",
   "main": "./dist/index.js",
   "scripts": {

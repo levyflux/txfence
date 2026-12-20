@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 (2026-12-19)
+
+- Listing metadata for the official MCP Registry (`mcpName`, `server.json`). No code changes beyond the reported server version.
+
 ## 0.1.0 (2026-12-19)
 
 First release.

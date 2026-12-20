@@ -1,0 +1,28 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.levyflux/txfence",
+  "title": "txfence",
+  "description": "Policy firewall for agent wallets: limits, allowlists, simulation, human approval, audit log",
+  "repository": {
+    "url": "https://github.com/levyflux/txfence",
+    "source": "github"
+  },
+  "version": "0.1.1",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "txfence",
+      "version": "0.1.1",
+      "transport": { "type": "stdio" },
+      "packageArguments": [
+        { "type": "named", "name": "--policy", "description": "Path to the policy JSON file", "format": "filepath", "isRequired": true },
+        { "type": "named", "name": "--rpc", "description": "RPC endpoint per chain, as CHAIN_ID=URL, e.g. 196=https://xlayerrpc.okx.com", "isRequired": true, "isRepeated": true },
+        { "type": "named", "name": "--state", "description": "Directory for budgets and the audit log", "format": "filepath", "default": ".txfence" }
+      ],
+      "environmentVariables": [
+        { "name": "TXFENCE_PRIVATE_KEY", "description": "Private key of the wallet the policy protects (0x-prefixed). Never exposed to the agent.", "isRequired": true, "isSecret": true }
+      ]
+    }
+  ]
+}

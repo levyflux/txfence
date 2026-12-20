@@ -1,0 +1,68 @@
+{
+  "name": "txfence",
+  "version": "0.0.0",
+  "description": "A policy firewall between AI agents and their crypto wallets: spend limits, allowlists, simulation, human approval and a tamper-evident audit log, in front of any signer.",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "keywords": [
+    "ai-agent",
+    "wallet",
+    "policy",
+    "guardrails",
+    "viem",
+    "evm",
+    "mcp",
+    "security",
+    "mcp-server",
+    "model-context-protocol"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "viem": "^2.58.14",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  },
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "import": "./dist/mcp.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "txfence": "./dist/cli.js",
+    "txfence-mcp": "./dist/cli.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/levyflux/txfence.git"
+  },
+  "homepage": "https://github.com/levyflux/txfence#readme",
+  "bugs": {
+    "url": "https://github.com/levyflux/txfence/issues"
+  }
+}

@@ -1,0 +1,76 @@
+import { toEventSelector, type Address, type Hex, type Log, type PublicClient } from 'viem'
+import type { AssetChange } from './evaluate.js'
+import { NATIVE_PLACEHOLDER } from './evaluate.js'
+
+export interface SimulationResult {
+  reverted: boolean
+  revertReason?: string
+  /** Net balance changes of the signing account. Native coin appears as 0xeeee…eeee. */
+  changes: AssetChange[]
+}
+
+export interface Simulator {
+  simulate(input: { account: Address; chainId: number; to: Address; value: bigint; data?: Hex }): Promise<SimulationResult>
+}
+
+const TRANSFER = toEventSelector('Transfer(address,address,uint256)')
+const topicAddress = (topic: Hex) => `0x${topic.slice(26)}`.toLowerCase() as Address
+
+/**
+ * Net per-token balance changes of `account`, read from Transfer logs.
+ * ERC-20 transfers carry the amount in data; ERC-721 transfers carry the token id as a fourth topic
+ * and count as one unit, so moving any NFT shows up as an outflow of that collection.
+ * With `traceTransfers`, nodes also emit native-coin movements as Transfer logs from 0xeeee…eeee.
+ */
+export function changesFromLogs(account: Address, logs: Pick<Log, 'address' | 'topics' | 'data'>[]): AssetChange[] {
+  const self = account.toLowerCase()
+  const net = new Map<string, bigint>()
+  for (const log of logs) {
+    const [sig, fromTopic, toTopic, idTopic] = log.topics
+    if (sig !== TRANSFER || !fromTopic || !toTopic) continue
+    const from = topicAddress(fromTopic)
+    const to = topicAddress(toTopic)
+    if (from !== self && to !== self) continue
+    const amount = idTopic ? 1n : log.data && log.data !== '0x' ? BigInt(log.data.slice(0, 66)) : 0n
+    const token = log.address.toLowerCase()
+    let diff = net.get(token) ?? 0n
+    if (from === self) diff -= amount
+    if (to === self) diff += amount
+    net.set(token, diff)
+  }
+  return [...net].filter(([, d]) => d !== 0n).map(([token, diff]) => ({ token: token as Address, diff }))
+}
+
+/**
+ * Simulates with `eth_simulateV1` and `traceTransfers`, then reads the account's net transfers.
+ * Works on geth ≥ 1.14, reth and anvil. If the node lacks eth_simulateV1, `simulate` throws and the
+ * policy's `simulation.onUnavailable` decides (deny by default).
+ */
+export function viemSimulator(clients: PublicClient | Record<number, PublicClient>): Simulator {
+  const pick = (chainId: number): PublicClient => {
+    if ('request' in clients) return clients as PublicClient
+    const client = (clients as Record<number, PublicClient>)[chainId]
+    if (!client) throw new Error(`txfence: no simulation client for chain ${chainId}`)
+    return client
+  }
+  return {
+    async simulate({ account, chainId, to, value, data }) {
+      const client = pick(chainId)
+      const actual = await client.getChainId()
+      if (actual !== chainId) throw new Error(`txfence: simulation client is on chain ${actual}, transaction is for ${chainId}`)
+      const [block] = await client.simulateBlocks({
+        blocks: [{ calls: [{ account, to, value, data }] }],
+        traceTransfers: true,
+        validation: false,
+      })
+      const call = block?.calls?.[0] as { status: string; error?: Error; logs?: Log[] } | undefined
+      if (!call) throw new Error('txfence: node returned no simulation result')
+      const changes = changesFromLogs(account, call.logs ?? [])
+      if (value > 0n && !changes.some((c) => c.token === NATIVE_PLACEHOLDER) && call.status === 'success') {
+        // Some nodes ignore traceTransfers. Without the native log we cannot see value moving, so refuse to guess.
+        throw new Error('txfence: node did not trace native transfers (traceTransfers unsupported)')
+      }
+      return { reverted: call.status !== 'success', revertReason: call.error?.message, changes }
+    },
+  }
+}

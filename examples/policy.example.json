@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "chains": ["eip155:196"],
+  "assets": [
+    {
+      "id": "okb",
+      "chain": "eip155:196",
+      "decimals": 18,
+      "perTx": "200000000000000000",
+      "askAbove": "50000000000000000",
+      "windows": [{ "seconds": 86400, "max": "500000000000000000" }]
+    }
+  ],
+  "recipients": [
+    { "address": "0x0000000000000000000000000000000000000001", "label": "replace with your treasury" }
+  ],
+  "rateLimits": [{ "seconds": 3600, "maxTx": 20 }]
+}

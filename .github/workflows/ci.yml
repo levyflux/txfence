@@ -19,3 +19,19 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  integrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            examples/integrations/package-lock.json
+      - uses: foundry-rs/foundry-toolchain@v1
+      - run: npm ci && npm run build
+      - run: npm ci && npm run typecheck && npm test
+        working-directory: examples/integrations

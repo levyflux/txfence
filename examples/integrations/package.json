@@ -1,0 +1,30 @@
+{
+  "name": "txfence-integration-examples",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "agentkit": "tsx agentkit.ts",
+    "goat": "tsx goat.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --ignoreConfig --noEmit --module nodenext --moduleResolution nodenext --target es2022 --strict --skipLibCheck --types node agentkit.ts goat.ts chain.ts testToken.ts integrations.test.ts"
+  },
+  "dependencies": {
+    "@coinbase/agentkit": "^0.10.4",
+    "@goat-sdk/core": "^0.5.0",
+    "@goat-sdk/wallet-evm": "^0.3.0",
+    "@goat-sdk/wallet-viem": "^0.3.0",
+    "graphql": "^17.1.0",
+    "txfence": "file:../..",
+    "viem": "^2.58.14"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "@solana/kit": "^8.7.0"
+  }
+}

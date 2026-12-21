@@ -22,6 +22,6 @@ Each example runs the same five requests: a payment to the treasury in ETH and i
 ## Notes
 
 - **AgentKit sends analytics.** Version 0.10.x posts the wallet address and chain id when a wallet provider is created, and the wallet address and action name on every action call, to `cca-lite.coinbase.com`. There is no opt-out. `blockAgentKitAnalytics()` in agentkit.ts answers those requests locally.
-- **AgentKit 0.10.4's own dependencies conflict** (it pins `@solana/kit` 2.3.0 while its x402 dependency needs 8.x), so it fails to load even if you only use EVM. `package.json` here overrides `@solana/kit` to 8.x. AgentKit also needs `graphql` installed.
+- **Install with npm's default peer handling.** With `legacy-peer-deps=true` npm skips peers AgentKit needs and it fails to load. The `.npmrc` here sets it to false.
 - **Both frameworks read tokens with multicall.** Anvil has no Multicall3, so [chain.ts](chain.ts) places a minimal one ([MiniMulticall3.sol](MiniMulticall3.sol)) at the canonical address. On real chains this isn't needed.
 - **GOAT 0.5.0 pins viem 2.23.4 and zod 3.** txfence's account is a plain viem account object, so the two viem versions work together.

@@ -18,7 +18,7 @@ import {
 import * as knownChains from 'viem/chains'
 import { createFence, findPolicyDenied, type ApprovalRequest, type Approver, type Fence, type GuardOptions } from './guard.js'
 import { viemSimulator } from './simulate.js'
-import { fmt, type Finding } from './evaluate.js'
+import { fmt, safeText, type Finding } from './evaluate.js'
 import type { Intent } from './decode.js'
 import type { AssetRule } from './policy.js'
 
@@ -57,9 +57,9 @@ export function describeIntent(intent: Intent, assets: AssetRule[]): string {
     case 'native-transfer':
       return `Send ${fmt(asset(intent.chain), intent.amount)} to ${intent.to}`
     case 'token-transfer':
-      return `Send ${fmt(asset(intent.chain, intent.token), intent.amount)} of token ${intent.token} to ${intent.to}${intent.from ? ` from ${intent.from}` : ''}`
+      return `Send ${fmt(asset(intent.chain, intent.token), intent.amount)} of token ${intent.token} to ${intent.to}${intent.from ? ` from ${intent.from}` : ''}${intent.via ? ' (signed authorization)' : ''}`
     case 'token-approval':
-      return `Let ${intent.spender} spend up to ${fmt(asset(intent.chain, intent.token), intent.amount)} of token ${intent.token} (${intent.via})`
+      return `Let ${intent.spender} spend up to ${fmt(asset(intent.chain, intent.token), intent.amount)} of token ${intent.token} (${intent.via})${intent.payTo ? `, to pay ${intent.payTo}` : intent.payTo === null ? ', final payee unknown' : ''}`
     case 'operator-approval':
       return `${intent.approved ? 'Let' : 'Stop letting'} ${intent.operator} move every NFT of ${intent.token}`
     case 'contract-call':
@@ -67,9 +67,9 @@ export function describeIntent(intent: Intent, assets: AssetRule[]): string {
     case 'contract-creation':
       return 'Deploy a new contract'
     case 'personal-message':
-      return `Sign the message: ${intent.message.length > 200 ? `${intent.message.slice(0, 200)}…` : intent.message}`
+      return `Sign the message: ${safeText(intent.message, 200)}`
     case 'typed-data':
-      return `Sign ${intent.primaryType} for ${intent.domainName ?? 'unknown app'} (${intent.verifyingContract ?? 'no contract'})`
+      return `Sign ${safeText(intent.primaryType)} for ${safeText(intent.domainName ?? 'unknown app')} (${intent.verifyingContract ?? 'no contract'})`
   }
 }
 
@@ -87,7 +87,7 @@ const txInput = {
  * The model can see, check and request; only what the policy allows gets signed.
  */
 export function createMcpServer(options: McpOptions): { server: McpServer; fence: Fence } {
-  const server = new McpServer({ name: 'txfence', version: '0.1.1' }, { capabilities: { tools: {} } })
+  const server = new McpServer({ name: 'txfence', version: '0.1.2' }, { capabilities: { tools: {} } })
   const publics = new Map<number, PublicClient>()
   const chains = new Map<number, Chain>()
   for (const [id, url] of Object.entries(options.rpc)) {
@@ -230,7 +230,7 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
     'sign_typed_data',
     {
       title: 'Sign EIP-712 data',
-      description: 'Sign EIP-712 typed data. Permits and Permit2 are checked as token approvals; other messages only for domains the policy lists.',
+      description: 'Sign EIP-712 typed data. Permits and Permit2 are checked as token approvals, EIP-3009 authorizations (x402 payments) as transfers; other messages only for domains the policy lists.',
       inputSchema: {
         domain: z.record(z.string(), z.unknown()),
         types: z.record(z.string(), z.array(z.object({ name: z.string(), type: z.string() }))),

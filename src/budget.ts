@@ -7,6 +7,8 @@ export interface Charge {
   key: string
   amount: bigint
   windows: { seconds: number; max: bigint }[]
+  /** Longest window this charge will ever be counted in. Stores must remember it at least this long. */
+  keepSeconds?: number
 }
 
 export type ReserveResult =
@@ -16,6 +18,7 @@ export type ReserveResult =
 /**
  * Rolling-window budgets. `reserve` must check every window and record every charge atomically,
  * so parallel agents sharing a store cannot both slip under a limit.
+ * Policies that share a budget should use the same windows: an entry is kept for the windows of the policy that wrote it.
  */
 export interface BudgetStore {
   /** Totals used inside a window ending now, per key. Read-only. */
@@ -29,10 +32,14 @@ interface Entry {
   id: string
   t: number
   amount: bigint
+  keepMs?: number
 }
+
+const entry = (id: string, t: number, c: Charge): Entry => ({ id, t, amount: c.amount, keepMs: (c.keepSeconds ?? 0) * 1000 })
 
 function check(state: Map<string, Entry[]>, charges: Charge[], nowMs: number): ReserveResult | null {
   for (const c of charges) {
+    if (typeof c.amount !== 'bigint' || c.amount < 0n) throw new RangeError(`txfence: charge on ${c.key} is negative or not a bigint`)
     const entries = state.get(c.key) ?? []
     for (const w of c.windows) {
       const since = nowMs - w.seconds * 1000
@@ -45,7 +52,7 @@ function check(state: Map<string, Entry[]>, charges: Charge[], nowMs: number): R
 
 function prune(state: Map<string, Entry[]>, nowMs: number, keepMs: number) {
   for (const [key, entries] of state) {
-    const kept = entries.filter((e) => e.t > nowMs - keepMs)
+    const kept = entries.filter((e) => e.t > nowMs - Math.max(keepMs, e.keepMs ?? 0))
     if (kept.length) state.set(key, kept)
     else state.delete(key)
   }
@@ -74,7 +81,7 @@ export class MemoryBudgetStore implements BudgetStore {
       const failed = check(this.state, charges, nowMs)
       if (failed) return failed
       const id = randomUUID()
-      for (const c of charges) this.state.set(c.key, [...(this.state.get(c.key) ?? []), { id, t: nowMs, amount: c.amount }])
+      for (const c of charges) this.state.set(c.key, [...(this.state.get(c.key) ?? []), entry(id, nowMs, c)])
       return { ok: true, id }
     })
   }
@@ -148,7 +155,7 @@ export class FileBudgetStore implements BudgetStore {
       const failed = check(state, charges, nowMs)
       if (failed) return failed
       const id = randomUUID()
-      for (const c of charges) state.set(c.key, [...(state.get(c.key) ?? []), { id, t: nowMs, amount: c.amount }])
+      for (const c of charges) state.set(c.key, [...(state.get(c.key) ?? []), entry(id, nowMs, c)])
       await this.save(state)
       return { ok: true, id }
     })

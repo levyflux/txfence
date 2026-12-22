@@ -6,14 +6,14 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 
 - **Works with any signer.** Wraps any viem `LocalAccount`: a local key, a KMS or HSM backed custom account, or a provider SDK that hands you a viem account. No vendor account, no hosted service.
 - **Default deny.** Unlisted chains, recipients, contracts, functions, tokens and message types are refused. Errors refuse too.
-- **Reads what the transaction does.** Decodes token transfers, approvals, `setApprovalForAll`, EIP-2612 permits and Permit2 signatures. Optionally simulates with `eth_simulateV1` and checks the account's real balance changes, so an allowed router call that would drain a different token is still refused.
+- **Reads what the transaction does.** Decodes token transfers, approvals, `setApprovalForAll`, EIP-2612 and DAI permits, Permit2 signatures and EIP-3009 authorizations (how x402 pays). Optionally simulates with `eth_simulateV1` and checks the account's real balance changes, so an allowed router call that would drain a different token is still refused.
 - **Budgets that hold under parallel agents.** Per-transaction caps, rolling windows and rate limits, reserved atomically. Agents that share a store share a budget.
 - **Human approval where you want it.** Amounts above a threshold, or any rule you mark `ask`, go to your approver (Slack, Telegram, a CLI prompt, MCP elicitation). No approver configured means no.
 - **Tamper-evident audit log.** Every decision, approval and signed hash goes into a hash-chained JSONL file. Editing or deleting a line breaks the chain.
 - **Never exposed:** raw hash signing and EIP-7702 delegation. The guarded account cannot do either.
 - **MCP server included.** Any MCP agent (Claude, Cursor, your own) gets a guarded wallet with one config entry, and approvals pop up in the client for the person, not the model.
 
-> Status: early (0.1.x). 45 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
+> Status: early (0.1.x). 74 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
 ## Give an MCP agent a guarded wallet
 
@@ -148,6 +148,15 @@ Result with AgentKit 0.10.4 (GOAT 0.5.0 gives the same five outcomes):
 
 > Note on AgentKit 0.10.x: it sends your wallet address, chain id and the name of every action it runs to `cca-lite.coinbase.com`, with no setting to turn it off. The example shows one way to block it.
 
+## x402 payments
+
+An x402 payment is a signature, not a transaction, so limits on transactions alone never see it. txfence reads both forms:
+
+- **EIP-3009** (`TransferWithAuthorization`, the default): checked as a transfer. The payee must be in `recipients`.
+- **Permit2** (`PermitWitnessTransferFrom`): the spender must be in `recipients` or `contracts`, and the payee named in the witness must be in `recipients`.
+
+Both use up `perTx`, `askAbove`, `windows` and `rateLimits`, on the same budget as ordinary transfers. You do not need to list the token in `typedDataDomains`. To pay services you have not listed, set `onViolation.unknownRecipient` to `ask`.
+
 ## Policy reference
 
 Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2](https://chainagnostic.org/CAIPs/caip-2) ids.
@@ -158,11 +167,11 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 | `assets[]` | Native coin (no `address`) or a token: `perTx` hard cap, `askAbove` approval threshold, `windows[]` rolling totals, `decimals` for readable messages. Tokens not listed cannot be transferred or approved. |
 | `recipients[]` | Addresses that may receive value or be approved as spenders. Optional `chain`. |
 | `contracts[]` | Contracts that may be called, with the `functions` allowed (signatures or 4-byte selectors) and `allowValue`. |
-| `rateLimits[]` | At most `maxTx` transactions per `seconds`. |
+| `rateLimits[]` | At most `maxTx` transactions per `seconds`. Signatures that pay (EIP-3009, Permit2 transfers) count too. |
 | `approvals.allowUnlimited` | Allow `type(uint256).max`-style approvals. Default `false`. |
 | `onViolation` | For unknown recipients, contracts and assets, and limit breaches: `deny` (default) or `ask` a human. |
 | `simulation` | When a simulator is configured: what to do if it is `onUnavailable` or the call `onRevert`. Default `deny`. |
-| `messages` | `personal` message signing (`deny` by default), listed EIP-712 `typedDataDomains`, and `otherTypedData`. Permit and Permit2 messages are always checked as approvals. |
+| `messages` | `personal` message signing (`deny` by default), listed EIP-712 `typedDataDomains`, and `otherTypedData`. Permits, Permit2 and EIP-3009 messages are always checked as approvals or payments; listing a domain never switches that off. |
 
 ## How a request is decided
 
@@ -180,6 +189,8 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 - txfence can only stop what goes through it. If the agent process can read the raw key, it can bypass the fence. Keep the key in a separate process, KMS or HSM.
 - Wallets that sign over JSON-RPC (`eth_sendTransaction` to a browser wallet) cannot be wrapped this way.
 - Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). Approvals granted *inside* a contract call are not yet detected from simulation.
+- Allowances (`approve`, EIP-2612, Permit2 `PermitSingle` and `PermitBatch`) are capped per approval but do not count against `windows`. Only approve spenders you trust.
+- Network fees are not limited. When you use the library, the caller sets the gas fields; the MCP server does not accept them.
 - No price oracle: limits are per asset in base units, not in USD.
 - Off-chain enforcement only, for now. On-chain enforcement (see roadmap) is what protects you if the host itself is compromised.
 

@@ -1,7 +1,7 @@
-import { bytesToHex, keccak256, type Address, type LocalAccount, type SignableMessage, type TransactionSerializable } from 'viem'
+import { bytesToHex, getTypesForEIP712Domain, keccak256, serializeTransaction, type Address, type LocalAccount, type SignableMessage, type TransactionSerializable } from 'viem'
 import { toAccount } from 'viem/accounts'
 import { decodeTransaction, decodeTypedDataAll, type Intent } from './decode.js'
-import { combine, evaluateEffects, evaluateIntent, fmt, type Finding, type Spend, type Verdict } from './evaluate.js'
+import { combine, evaluateEffects, evaluateIntent, evaluateSignature, fmt, type Finding, type Spend, type Verdict } from './evaluate.js'
 import { parsePolicy, type Policy, type PolicyInput } from './policy.js'
 import { MemoryBudgetStore, type BudgetStore, type Charge } from './budget.js'
 import type { AuditRecord, AuditSink } from './audit.js'
@@ -45,6 +45,42 @@ export function findPolicyDenied(error: unknown): PolicyDenied | undefined {
   return undefined
 }
 export const isPolicyDenied = (error: unknown) => findPolicyDenied(error) !== undefined
+
+/**
+ * Deep copy taken before the first await, so the caller cannot change a request between the check and the
+ * signature. Only data survives: class instances become plain objects and functions are dropped, except the
+ * `kzg` implementation blob transactions need.
+ */
+function snapshot<T>(v: T): T {
+  if (Array.isArray(v)) return v.map(snapshot) as T
+  if (v instanceof Uint8Array) return Uint8Array.from(v) as T
+  if (typeof v === 'function') return undefined as T
+  if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === 'kzg' ? x : snapshot(x)])) as T
+  return v
+}
+
+/**
+ * viem hashes only the domain fields named in `types.EIP712Domain`, when the caller supplies one. Returns the
+ * message with the domain type derived from the domain itself, plus whether the caller's type was the same.
+ * The type stays in, because signers that send the message elsewhere need it to serialize the domain.
+ */
+function normalizeTypedData(input: any): { td: any; sameDomain: boolean } {
+  const { types: { EIP712Domain: declared, ...types } = {} as any, ...rest } = snapshot(input)
+  const domain = { ...rest.domain }
+  if (typeof domain.chainId === 'string' && /^\d+$/.test(domain.chainId)) domain.chainId = BigInt(domain.chainId)
+  const derived = getTypesForEIP712Domain({ domain })
+  const flat = (f: any) => JSON.stringify(f?.map?.((x: any) => [x?.name, x?.type]))
+  return { td: { ...rest, domain, types: { EIP712Domain: derived, ...types } }, sameDomain: declared === undefined || flat(declared) === flat(derived) }
+}
+
+/** Chains like Base pass their own serializer, which gives the standard encoding for ordinary transactions. */
+async function isStandardSerializer(tx: any, serializer: (tx: any) => unknown): Promise<boolean> {
+  try {
+    return (await serializer(snapshot(tx))) === serializeTransaction(tx)
+  } catch {
+    return false
+  }
+}
 
 export interface GuardOptions {
   policy: Policy | PolicyInput
@@ -103,6 +139,28 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
   const assetKey = (id: string) => `${scope}:asset:${id}`
   const rateKey = `${scope}:tx`
 
+  /** Rolling windows and rate limits, read-only here; the atomic check happens in reserve(). */
+  async function budgetFindings(spends: Spend[], countsAsTx: boolean): Promise<Finding[]> {
+    const findings: Finding[] = []
+    const t = now()
+    for (const spend of spends) {
+      const asset = policy.assets.find((a) => a.id === spend.asset)
+      for (const w of asset?.windows ?? []) {
+        const used = await store.used(assetKey(spend.asset), w.seconds, t)
+        if (used + spend.amount > w.max) {
+          findings.push({ code: 'over-window', verdict: policy.onViolation.overLimit, message: `${fmt(asset, spend.amount)} would bring the ${w.seconds}s total to ${fmt(asset, used + spend.amount)}, over ${fmt(asset, w.max)}` })
+        }
+      }
+    }
+    for (const r of countsAsTx ? policy.rateLimits : []) {
+      const used = await store.used(rateKey, r.seconds, t)
+      if (used + 1n > BigInt(r.maxTx)) {
+        findings.push({ code: 'rate-limit', verdict: policy.onViolation.overLimit, message: `more than ${r.maxTx} transactions in ${r.seconds}s` })
+      }
+    }
+    return findings
+  }
+
   async function evaluateTx(tx: TransactionSerializable): Promise<CheckResult> {
     const intent = decodeTransaction({ chainId: tx.chainId, to: tx.to ?? null, value: tx.value, data: tx.data })
     const intents = [intent]
@@ -131,23 +189,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
       }
     }
 
-    // Rolling windows and rate limits, read-only here; the atomic check happens in reserve().
-    const t = now()
-    for (const spend of spends) {
-      const asset = policy.assets.find((a) => a.id === spend.asset)
-      for (const w of asset?.windows ?? []) {
-        const used = await store.used(assetKey(spend.asset), w.seconds, t)
-        if (used + spend.amount > w.max) {
-          findings.push({ code: 'over-window', verdict: policy.onViolation.overLimit, message: `${fmt(asset, spend.amount)} would bring the ${w.seconds}s total to ${fmt(asset, used + spend.amount)}, over ${fmt(asset, w.max)}` })
-        }
-      }
-    }
-    for (const r of policy.rateLimits) {
-      const used = await store.used(rateKey, r.seconds, t)
-      if (used + 1n > BigInt(r.maxTx)) {
-        findings.push({ code: 'rate-limit', verdict: policy.onViolation.overLimit, message: `more than ${r.maxTx} transactions in ${r.seconds}s` })
-      }
-    }
+    findings.push(...(await budgetFindings(spends, true)))
     const { verdict } = combine(findings)
     return { verdict, intents, findings, spends, simulation }
   }
@@ -157,8 +199,9 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
       key: assetKey(s.asset),
       amount: s.amount,
       windows: overrideWindows ? [] : (policy.assets.find((a) => a.id === s.asset)?.windows ?? []),
+      keepSeconds: Math.max(0, ...(policy.assets.find((a) => a.id === s.asset)?.windows ?? []).map((w) => w.seconds)),
     }))
-    if (isTx) charges.push({ key: rateKey, amount: 1n, windows: overrideWindows ? [] : policy.rateLimits.map((r) => ({ seconds: r.seconds, max: BigInt(r.maxTx) })) })
+    if (isTx) charges.push({ key: rateKey, amount: 1n, keepSeconds: Math.max(0, ...policy.rateLimits.map((r) => r.seconds)), windows: overrideWindows ? [] : policy.rateLimits.map((r) => ({ seconds: r.seconds, max: BigInt(r.maxTx) })) })
     return charges
   }
 
@@ -222,17 +265,30 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
 
   const account = toAccount({
     address: inner.address,
-    async signTransaction(tx, opts) {
-      const checked = await evaluateTx(tx)
-      return authorize('signTransaction', checked, true, () => inner.signTransaction(tx, opts as any))
+    async signTransaction(input, opts) {
+      const tx = snapshot(input) as any
+      if (tx.value !== undefined) tx.value = BigInt(tx.value)
+      let checked = await evaluateTx(tx)
+      if (opts?.serializer && !(await isStandardSerializer(tx, opts.serializer))) {
+        const findings: Finding[] = [...checked.findings, { code: 'custom-serializer', verdict: 'deny', message: 'the serializer encodes something other than the standard transaction that was checked' }]
+        checked = { ...checked, findings, verdict: 'deny' }
+      }
+      // The serializer decides which bytes get signed, so the caller's is never passed on.
+      return authorize('signTransaction', checked, true, () => inner.signTransaction(tx))
     },
-    async signTypedData(td) {
-      const intents = decodeTypedDataAll(td as any)
-      const evals = intents.map((i) => evaluateIntent(policy, i, address))
-      const checked = { ...combine(evals.flatMap((e) => e.findings), []), intents }
-      return authorize('signTypedData', checked, false, () => inner.signTypedData(td as any))
+    async signTypedData(input) {
+      const { td, sameDomain } = normalizeTypedData(input)
+      const intents = decodeTypedDataAll(td)
+      const { findings, spends } = evaluateSignature(policy, intents, address)
+      // A signature that pays someone uses up budgets and rate limits like a transaction does.
+      const isPayment = intents.some((i) => i.kind === 'token-transfer' || (i.kind === 'token-approval' && i.via === 'permit2-transfer'))
+      if (!sameDomain) findings.push({ code: 'domain-mismatch', verdict: 'deny', message: 'types.EIP712Domain does not describe the domain that was given' })
+      findings.push(...(await budgetFindings(spends, isPayment)))
+      const checked = { ...combine(findings, spends), intents }
+      return authorize('signTypedData', checked, isPayment, () => inner.signTypedData(td))
     },
-    async signMessage({ message }: { message: SignableMessage }) {
+    async signMessage(input: { message: SignableMessage }) {
+      const { message } = snapshot(input)
       const text = typeof message === 'string' ? message : typeof message.raw === 'string' ? message.raw : bytesToHex(message.raw)
       const intent: Intent = { kind: 'personal-message', message: text }
       const checked = { ...evaluateIntent(policy, intent, address), intents: [intent] }

@@ -1,6 +1,6 @@
-import { formatUnits, type Address } from 'viem'
+import { formatUnits, isAddress, type Address } from 'viem'
 import type { Intent } from './decode.js'
-import { MAX_UINT160, MAX_UINT256 } from './decode.js'
+import { MAX_UINT160, MAX_UINT256, movesFunds } from './decode.js'
 import type { AssetRule, Policy } from './policy.js'
 
 export type Verdict = 'allow' | 'ask' | 'deny'
@@ -48,6 +48,12 @@ const label = (policy: Policy, chain: string, address: Address) =>
   findContract(policy, chain, address)?.label ??
   address
 
+/** Text chosen by the agent, made safe to show a person: one line, no control or direction characters, bounded. */
+export const safeText = (text: unknown, max = 80) => {
+  const clean = String(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ')
+  return clean.length > max ? `${clean.slice(0, max)}…` : clean
+}
+
 /** "0.8 eth" when the asset declares decimals, otherwise base units. */
 export const fmt = (asset: AssetRule | undefined, amount: bigint) =>
   asset?.decimals !== undefined ? `${formatUnits(amount, asset.decimals)} ${asset.id}` : `${amount}${asset ? ` ${asset.id}` : ''}`
@@ -67,6 +73,15 @@ export function checkAmount(policy: Policy, asset: AssetRule, amount: bigint, wh
 function checkCounterparty(policy: Policy, chain: string, who: Address, role: string): Finding[] {
   if (isRecipient(policy, chain, who) || findContract(policy, chain, who)) return []
   return [{ code: `unknown-${role}`, verdict: policy.onViolation.unknownContract, message: `${role} ${who} is not in the policy` }]
+}
+
+/** Native value sent along with a token call goes to the called contract, which must be allowed to receive it. */
+function checkTokenCallValue(policy: Policy, chain: string, to: Address, value: bigint, findings: Finding[], spends: Spend[]) {
+  if (value === 0n) return
+  if (!isRecipient(policy, chain, to) && !findContract(policy, chain, to)?.allowValue) {
+    findings.push({ code: 'unknown-recipient', verdict: policy.onViolation.unknownRecipient, message: `recipient ${to} of native value is not in the policy` })
+  }
+  checkNativeValue(policy, chain, value, findings, spends)
 }
 
 /** Native value attached to any call is an outflow of the native asset. */
@@ -118,32 +133,41 @@ export function evaluateIntent(policy: Policy, intent: Intent, account: Address)
         // Pulling funds in is not an outflow of ours; keep the recipient check but drop the spend.
         spends.pop()
       }
-      checkNativeValue(policy, intent.chain, intent.value, findings, spends)
+      checkTokenCallValue(policy, intent.chain, intent.token, intent.value, findings, spends)
       break
     }
     case 'token-approval': {
       const asset = findAsset(policy, intent.chain, intent.token)
       const unlimited = intent.amount >= MAX_UINT160 || intent.amount === MAX_UINT256
-      if (intent.amount === 0n && intent.via === 'approve') break // revoking is always allowed
+      if (intent.amount === 0n && intent.via === 'approve') {
+        // Revoking is always allowed, but native value sent along is still a payment.
+        checkTokenCallValue(policy, intent.chain, intent.token, intent.value, findings, spends)
+        break
+      }
       if (!asset) {
         findings.push({ code: 'unknown-asset', verdict: policy.onViolation.unknownAsset, message: `token ${intent.token} is not an allowed asset` })
-      } else if (unlimited) {
-        if (!policy.approvals.allowUnlimited) {
-          findings.push({ code: 'unlimited-approval', verdict: 'deny', message: `unlimited ${intent.via} of ${asset.id} to ${label(policy, intent.chain, intent.spender)} is not allowed` })
-        }
-      } else {
+      } else if (unlimited && !policy.approvals.allowUnlimited) {
+        findings.push({ code: 'unlimited-approval', verdict: 'deny', message: `unlimited ${intent.via} of ${asset.id} to ${label(policy, intent.chain, intent.spender)} is not allowed` })
+      } else if (!unlimited || intent.via === 'permit2-transfer') {
+        // allowUnlimited is about allowances. A payment always has to fit the limits.
         findings.push(...checkAmount(policy, asset, intent.amount, `Approval (${intent.via})`))
       }
+      // A Permit2 transfer signature is spent once, so it is a payment: count it. Allowances are capped, not counted.
+      if (asset && intent.via === 'permit2-transfer') spends.push({ asset: asset.id, amount: intent.amount })
       findings.push(...checkCounterparty(policy, intent.chain, intent.spender, 'spender'))
-      checkNativeValue(policy, intent.chain, intent.value, findings, spends)
+      if (intent.payTo !== undefined && (intent.payTo === null || !isRecipient(policy, intent.chain, intent.payTo))) {
+        findings.push({ code: 'unknown-recipient', verdict: policy.onViolation.unknownRecipient, message: intent.payTo ? `recipient ${intent.payTo} is not in the policy` : 'the Permit2 witness does not say who gets paid' })
+      }
+      checkTokenCallValue(policy, intent.chain, intent.token, intent.value, findings, spends)
       break
     }
     case 'operator-approval': {
       if (intent.approved) findings.push(...checkCounterparty(policy, intent.chain, intent.operator, 'operator'))
-      checkNativeValue(policy, intent.chain, intent.value, findings, spends)
+      checkTokenCallValue(policy, intent.chain, intent.token, intent.value, findings, spends)
       break
     }
     case 'contract-call': {
+      if (intent.malformed) findings.push({ code: 'malformed-token-call', verdict: 'deny', message: `arguments of token function ${intent.selector} cannot be decoded` })
       const contract = findContract(policy, intent.chain, intent.to)
       if (!contract) {
         findings.push({ code: 'unknown-contract', verdict: policy.onViolation.unknownContract, message: `contract ${intent.to} is not in the policy` })
@@ -164,16 +188,42 @@ export function evaluateIntent(policy: Policy, intent: Intent, account: Address)
       }
       break
     case 'typed-data': {
+      if (movesFunds(intent.primaryType)) {
+        findings.push({ code: 'unreadable-permit', verdict: 'deny', message: `${safeText(intent.primaryType)} can move funds, but it does not match a format txfence can read` })
+        break
+      }
+      if (intent.verifyingContract !== undefined && !isAddress(intent.verifyingContract, { strict: false })) {
+        findings.push({ code: 'invalid-domain', verdict: 'deny', message: 'verifyingContract is not an address' })
+        break
+      }
       const allowed = policy.messages.typedDataDomains.some(
         (d) => d.chain === intent.chain && d.verifyingContract === intent.verifyingContract && (!d.name || d.name === intent.domainName),
       )
       if (!allowed) {
-        findings.push({ code: 'typed-data-not-allowed', verdict: policy.messages.otherTypedData, message: `EIP-712 ${intent.primaryType} for ${intent.verifyingContract ?? 'no contract'} on ${intent.chain ?? 'no chain'} is not allowed` })
+        findings.push({ code: 'typed-data-not-allowed', verdict: policy.messages.otherTypedData, message: `EIP-712 ${safeText(intent.primaryType)} for ${intent.verifyingContract ?? 'no contract'} on ${intent.chain ?? 'no chain'} is not allowed` })
       }
       break
     }
   }
   return combine(findings, spends)
+}
+
+/**
+ * Evaluate every intent of one signature together. Amounts of the same asset are added up first,
+ * so a batch cannot split one large payment into entries that each stay under the limit.
+ */
+export function evaluateSignature(policy: Policy, intents: Intent[], account: Address): Evaluation {
+  const evals = intents.map((i) => evaluateIntent(policy, i, account))
+  const findings = evals.flatMap((e) => e.findings)
+  const totals = new Map<string, { amount: bigint; parts: number }>()
+  for (const s of evals.flatMap((e) => e.spends)) {
+    const t = totals.get(s.asset) ?? { amount: 0n, parts: 0 }
+    totals.set(s.asset, { amount: t.amount + s.amount, parts: t.parts + 1 })
+  }
+  for (const [id, { amount, parts }] of totals) {
+    if (parts > 1) findings.push(...checkAmount(policy, policy.assets.find((a) => a.id === id)!, amount, 'Batch total'))
+  }
+  return combine(findings, [...totals].map(([asset, { amount }]) => ({ asset, amount })))
 }
 
 /** Native coin in viem's traceAssetChanges output. */

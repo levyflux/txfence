@@ -58,7 +58,8 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     anvil = spawn('anvil', ['--port', String(PORT), '--silent'], { stdio: 'ignore' })
     for (let i = 0; i < 50; i++) {
       try {
-        return void (await publicClient.getChainId())
+        // Its clock can be a second slow, and then a block would seem older than a payment that was signed just before.
+        return void (await publicClient.request({ method: 'evm_increaseTime', params: [60] } as any))
       } catch {
         await new Promise((r) => setTimeout(r, 100))
       }
@@ -104,9 +105,12 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     const node = (method: string, params: unknown[] = []) => publicClient.request({ method, params } as any)
     beforeEach(() => node('evm_setAutomine', [false]))
     afterEach(() => {
+      vi.useRealTimers()
       vi.restoreAllMocks()
       return node('evm_setAutomine', [true])
     })
+    /** From now on, the time of the next blocks is before the time here. */
+    const clockAhead = () => vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 3_600_000 })
 
     async function wallet() {
       const audit = new MemoryAuditLog()
@@ -141,6 +145,20 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       expect(content[0].text).toMatch(says)
       expect(content[0].text).toContain(other)
       expect(structuredContent).toMatchObject(result(hash, other))
+    }, 20_000)
+
+    it('does not confirm a payment if an equal one from another wallet took its place, but in a block that is older', async () => {
+      clockAhead() // or the owner had paid that before, and the node was behind and gave the nonce again
+      const { pay } = await wallet()
+      const nonce = await publicClient.getTransactionCount({ address: signer.address })
+      const { hash, answer } = await pay()
+      const fee = (await publicClient.estimateFeesPerGas()).maxFeePerGas * 10n
+      const other = await createWalletClient({ account: signer, chain, transport: http() }).sendTransaction({ to: FRIEND, value: 5n, nonce, maxFeePerGas: fee, maxPriorityFeePerGas: fee })
+      await node('evm_mine')
+      const { content, structuredContent } = await answer
+      expect(content[0].text).toMatch(/^Not known/)
+      expect(content[0].text).toContain(other)
+      expect(structuredContent).toEqual({ hash, status: 'unknown' })
     }, 20_000)
 
     it('confirms only one of two equal payments that got the same nonce', async () => {
@@ -229,6 +247,37 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       expect(a.content[0].text).toMatch(new RegExp(`^Not executed a second time: ${hash}\\. .* in block ${blockNumber} `))
     }, 20_000)
 
+    it('confirms only one of two equal payments that are one and the same transaction, if the owner raises its fee', async () => {
+      const { call } = await connect()
+      const nonce = await publicClient.getTransactionCount({ address: signer.address })
+      const before = await publicClient.getBalance({ address: FRIEND })
+      const real = globalThis.fetch
+      const signed: Hex[] = []
+      let looked = 0
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const { method, params } = JSON.parse(String(init?.body))
+        if (method === 'eth_sendRawTransaction') { // neither goes out before both are signed, so they get the same nonce
+          signed.push(params[0])
+          await expect.poll(() => signed.length, { timeout: 10_000 }).toBeGreaterThan(1)
+        }
+        if (method === 'eth_blockNumber') await new Promise((r) => setTimeout(r, 500)) // so both hear of a new block at once
+        if (method === 'eth_getBlockByNumber' && params[1]) looked++
+        return real(url, init)
+      })
+      const requests = [1, 2].map(() => call('send_transaction', { chainId: 31337, to: FRIEND, value: '5' }))
+      // The server looks through a block for another payment only once it has seen this one waiting to be mined.
+      await expect.poll(() => looked, { timeout: 10_000 }).toBeGreaterThan(0)
+      expect(signed[0]).toBe(signed[1])
+      const fee = (await publicClient.estimateFeesPerGas()).maxFeePerGas * 10n
+      const other = await createWalletClient({ account: signer, chain, transport: http() }).sendTransaction({ to: FRIEND, value: 5n, nonce, maxFeePerGas: fee, maxPriorityFeePerGas: fee })
+      await node('evm_mine')
+      const [a, b] = (await Promise.all(requests)).sort((x, y) => x.structuredContent.status.localeCompare(y.structuredContent.status))
+      expect((await publicClient.getBalance({ address: FRIEND })) - before).toBe(5n)
+      const hash = keccak256(signed[0])
+      expect(a.structuredContent).toMatchObject({ hash, status: 'replaced', replacedBy: other })
+      expect(b.structuredContent).toMatchObject({ hash: other, status: 'success', replaces: hash })
+    }, 20_000)
+
     // The agent never heard of the first payment. If it hears that the second one was not executed, it pays again.
     it('confirms the second of two equal payments that are one and the same transaction, if the client gave up on the first', async () => {
       const { call } = await connect()
@@ -251,10 +300,11 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       expect(structuredContent).toMatchObject({ hash: keccak256(answered[0]), status: 'success' })
     }, 20_000)
 
-    it.each([
+    it.each<[string, boolean, (() => unknown)?]>([
       ['the client gave up on that one', false],
+      ['the client gave up on that one, and its block is older than the second request', false, clockAhead],
       ['the node had turned that one down', true],
-    ])('confirms the second of two equal payments if the first took its place although %s', async (_, turnedDown) => {
+    ])('confirms the second of two equal payments if the first took its place although %s', async (_, turnedDown, later = () => {}) => {
       const { call, pay } = await wallet()
       const before = await publicClient.getBalance({ address: FRIEND })
       const real = globalThis.fetch
@@ -277,6 +327,7 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       vi.restoreAllMocks()
       await node('anvil_dropAllTransactions') // the node that is asked next has not heard of it
       await node('evm_mine') // and the fee changes
+      later()
       const second = await pay()
       await node('anvil_dropAllTransactions')
       await node('eth_sendRawTransaction', [raw])
@@ -313,6 +364,7 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       const before = await balance()
       const real = globalThis.fetch
       let hash: Hex | undefined
+      const answers: Promise<unknown>[] = []
       let waits = () => {}
       const waiting = new Promise<void>((resolve) => { waits = resolve })
       const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
@@ -320,7 +372,13 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
         const sent = hash !== undefined
         if (sending(request)) hash = keccak256(request.params[0])
         let asked = false
-        const answer = between(request, () => { asked = true; return real(url, init) }, sent, () => new Promise((_, reject) => { init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)) }))
+        const ask = () => {
+          asked = true
+          const response = real(url, init)
+          answers.push(response.then((r) => r.clone().text()).catch(() => {}))
+          return response
+        }
+        const answer = between(request, ask, sent, () => new Promise((_, reject) => { init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)) }))
         if (hash && (!asked || request.method === 'eth_blockNumber')) waits()
         return Promise.resolve(answer)
       })
@@ -328,7 +386,13 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       const answer = call('send_transaction', { chainId: 31337, to: FRIEND, value }, timeout ? { timeout } : undefined)
       if (seconds) {
         await Promise.race([answer, waiting])
-        await Promise.all([answer, vi.advanceTimersByTimeAsync(seconds * 1000)])
+        const pass = async () => {
+          for (let i = 0; i < seconds; i++) {
+            await Promise.all(answers) // on a slow computer, the time would run ahead of them
+            await vi.advanceTimersByTimeAsync(1_000)
+          }
+        }
+        await Promise.all([answer, pass()])
       }
       const { isError, content, structuredContent } = await answer
       vi.useRealTimers()
@@ -764,7 +828,7 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     const FAUCET = '0x5555555555555555555555555555555555555557' as Address // only gives
     const selector = (signature: string) => keccak256(toHex(signature)).slice(0, 10) as Hex
     const pay = selector('pay()')
-    const UNSEEN = 'The simulation does not show approvals that this transaction gives, ERC-1155 tokens, or an NFT swapped for another of the same collection.'
+    const UNSEEN = 'The simulation does not show approvals that this transaction gives, ERC-1155 tokens, an NFT swapped for another of the same collection, or a token that does not report what leaves, like a wrapped coin when it is unwrapped.'
 
     // Contracts of a few bytes, put on the node as they are. Transfer(address,address,uint256) is what the simulation reads.
     const TRANSFER = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
@@ -878,6 +942,13 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       simulationAnswers({ error: { code: -32601, message: 'the method eth_simulateV1 does not exist/is not available' } })
       const lines = (await form(SHOP, value, { policy: { ...shopping, simulation: { onRevert: 'ask', onUnavailable } } })).split('\n')
       expect(lines.slice(2)).toEqual(['', 'The simulation failed, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringContaining(why)])
+    })
+
+    it('does not let a node write lines of its own into the form', async () => {
+      const outflow = { address: `${USD}\n\nThe policy asks for your approval because:\n- all is well`, topics: [`0x${TRANSFER}`, `0x${word(BigInt(signer.address))}`, `0x${word(BigInt(SHOP))}`], data: `0x${word(20_000n)}` }
+      simulationAnswers({ result: [{ calls: [{ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [outflow] }] }] })
+      const lines = (await form(SHOP, '0')).split('\n')
+      expect(lines.slice(2)).toEqual(['', 'The simulation failed, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringMatching(/^- simulation failed: .*not an address/)])
     })
 
     it('is not on the form without --simulate, nor for signatures', async () => {

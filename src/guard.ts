@@ -99,7 +99,7 @@ export interface GuardOptions {
   approver?: Approver
   /** Check simulated balance changes, not just decoded calldata. */
   simulator?: Simulator
-  /** URLs with a key in them, for example the one of your node. When something fails, they are hidden in findings and in the audit log, also in parts. */
+  /** URLs with a key in them, for example the one of your node. When something fails, they are hidden in findings and in the audit log, also in parts. A key of less than 8 characters is hidden only as a part of the whole path, not on its own. */
   secretUrls?: string[]
   now?: () => number
 }

@@ -1,4 +1,4 @@
-import { toEventSelector, type Address, type Hex, type Log, type PublicClient } from 'viem'
+import { isAddress, toEventSelector, type Address, type Hex, type Log, type PublicClient } from 'viem'
 import type { AssetChange } from './evaluate.js'
 import { NATIVE_PLACEHOLDER } from './evaluate.js'
 
@@ -31,6 +31,8 @@ export function changesFromLogs(account: Address, logs: Pick<Log, 'address' | 't
     const from = topicAddress(fromTopic)
     const to = topicAddress(toTopic)
     if (from !== self && to !== self) continue
+    // A person gets to see it, so a node must not be able to put text there.
+    if (!isAddress(log.address, { strict: false })) throw new Error('txfence: the address of a Transfer log is not an address')
     const amount = idTopic ? 1n : log.data && log.data !== '0x' ? BigInt(log.data.slice(0, 66)) : 0n
     const token = log.address.toLowerCase()
     let diff = net.get(token) ?? 0n

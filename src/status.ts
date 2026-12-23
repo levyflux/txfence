@@ -50,8 +50,7 @@ export interface Status {
 }
 
 export interface EqualPayment extends Pick<Status, 'hash' | 'replaces' | 'status'> {
-  /** Not set if this server has no record of it. */
-  signedAt?: string
+  signedAt: string
   /** Set if nobody can say whether it is equal, because an older version did not log the calldata. */
   maybeEqual?: boolean
 }
@@ -65,6 +64,18 @@ export interface Sources {
   nodeOf(chainId: number): PublicClient
   /** Aborted when the time is up. */
   stop: AbortSignal
+}
+
+/**
+ * An equal transaction that used the nonce of a payment, but that was not signed here, is mostly the same payment: the owner
+ * raised its fee. But a node that is behind can also give a nonce again that the owner has used for an equal payment before.
+ * Only the clocks can tell, and they can be wrong. So if the block seems to be older than the signature, nobody here knows
+ * whether the payment was made, and this is what to say then. Blocks have their time in whole seconds.
+ */
+export async function doubt(hash: Hex, signedAt: number, other: Hex, blockNumber: bigint, node: PublicClient): Promise<string | undefined> {
+  const { timestamp } = await node.getBlock({ blockNumber })
+  if (Number(timestamp) >= Math.floor(signedAt / 1000)) return undefined
+  return `Not known: ${hash}. Another transaction has the same nonce, recipient, amount and data, and it is in block ${blockNumber}: ${other}. If the owner raised the fee of this payment in another wallet, that is it, and it was paid. But the block seems to be older than this request, so it can also be an earlier payment, and then this one was not made. Do not send it again before the owner has said which it is.`
 }
 
 /** Fails once the time is up. */
@@ -113,13 +124,13 @@ export async function statusOf(tx: Signed, all: Signed[], sources: Sources): Pro
   }
 
   const named: EqualPayment[] = [], texts = [result.text]
-  const name = (payment: EqualPayment, when?: string) => {
+  const name = (payment: EqualPayment, when: string) => {
     const { hash, status, replaces, signedAt, maybeEqual } = payment
     named.push(payment)
-    texts.push(`${maybeEqual ? 'Another' : 'An equal'} payment that ${signedAt ? `was signed ${when}, at ${signedAt},` : 'this server has no record of'} ${status === 'success' ? 'was made' : 'may have been made or can still go through'}: ${replaces ? `${replaces}, as ${hash} with another fee` : hash}.`)
+    texts.push(`${maybeEqual ? 'Another' : 'An equal'} payment that was signed ${when}, at ${signedAt}, ${status === 'success' ? 'was made' : 'may have been made or can still go through'}: ${replaces ? `${replaces}, as ${hash} with another fee` : hash}.`)
     if (maybeEqual) texts.push('It may be an equal one, but an older version of txfence did not log the calldata to compare.')
   }
-  /** Names the nearest one. If that is perhaps not equal, or not from the log, it goes on until it has found one that is both. */
+  /** Names the nearest one. If nobody can say whether that is equal, it goes on until it has found one that is. */
   const lookFor = async (when: string, others: Iterable<Signed> | AsyncIterable<Signed>) => {
     let unsure = 0
     for await (const other of others) {
@@ -128,11 +139,10 @@ export async function statusOf(tx: Signed, all: Signed[], sources: Sources): Pro
       if (equal === false) continue
       if (!equal && unsure) { unsure++; continue }
       const found = await lookUp(other)
-      const payment = notPaid(found) ? found.equalPayments?.[0] : { hash: found.hash, replaces: found.replaces, status: found.status, signedAt: other.at }
-      if (!payment) continue
-      name({ ...payment, maybeEqual: equal ? undefined : true }, when)
-      if (!equal) unsure = 1
-      else if (payment.signedAt) break
+      if (notPaid(found)) continue
+      name({ hash: found.hash, replaces: found.replaces, status: found.status, signedAt: other.at, maybeEqual: equal ? undefined : true }, when)
+      if (equal) break
+      unsure = 1
     }
     if (unsure > 1) texts.push(`${unsure - 1} more that ${unsure > 2 ? 'were' : 'was'} signed ${when} may be equal too, for the same reason.`)
   }
@@ -151,7 +161,6 @@ export async function statusOf(tx: Signed, all: Signed[], sources: Sources): Pro
     }
   }
   let warning = sources.gap
-  for (const payment of result.equalPayments ?? []) name(payment)
   await lookFor('earlier', before)
   await lookFor('later', later()).catch(() => { warning = `${warning ? `${warning} ` : ''}The audit log could not be read again, so there may be newer payments.` })
 
@@ -224,17 +233,14 @@ async function outcomeOf(tx: Signed, all: Signed[], { read, gap, nodeOf, stop }:
   if (!user) return unknown(`Not known: ${hash}. Its nonce, ${nonce}, is used, but the node cannot show by which transaction. If the owner raised the fee of this payment in another wallet, it was paid. Do not send it again before the owner has looked up the wallet in a block explorer.`, problem)
 
   const blockNumber = user.blockNumber!
-  const replaced = (where = ''): Status => ({ text: `Not executed, and never will be: ${hash}. Another transaction from this wallet took its place in block ${blockNumber}${where}: ${user.hash}.`, status: 'replaced', hash, replacedBy: user.hash, blockNumber })
   // If it does the same, and nobody asked for it here, it is this payment, for which the owner raised the fee.
   // Another session may have asked for it a moment ago. It is in a block, so by now it would be in the log.
   const raised = user.hash !== hash && callIn(user) === call && !(await read()).some((t) => t.hash === user.hash)
-  if (user.hash !== hash && !raised) return replaced()
+  if (user.hash !== hash && !raised) return { text: `Not executed, and never will be: ${hash}. Another transaction from this wallet took its place in block ${blockNumber}: ${user.hash}.`, status: 'replaced', hash, replacedBy: user.hash, blockNumber }
   const receipt = await receiptOf(user.hash)
-  if (raised) {
-    // Unless it was there before: then the node was behind when it gave the nonce. Blocks have their time in whole seconds.
-    const { timestamp } = await node.getBlock({ blockNumber })
-    if (Number(timestamp) < Math.floor(Date.parse(tx.at) / 1000)) return { ...replaced(', before this one was signed'), equalPayments: receipt?.status === 'reverted' ? undefined : [{ hash: user.hash, status: receipt?.status ?? 'unknown' }] }
-  }
+  // If that one failed, nothing was paid either way.
+  const unsure = raised && receipt?.status === 'success' && (await doubt(hash, Date.parse(tx.at), user.hash, blockNumber, node))
+  if (unsure) return unknown(unsure)
   if (receipt) return settled(receipt, raised)
   return unknown(`Not known: ${hash}. It is in block ${blockNumber}${raised ? `, as ${user.hash} with another fee` : ''}, but the node cannot show whether it failed. Do not send it again before that is clear: look again later, or let the owner look it up in a block explorer.`)
 }

@@ -128,7 +128,8 @@ describe.skipIf(!hasAnvil)('transaction_status', () => {
     anvil = spawn('anvil', ['--port', String(PORT), '--silent', '--no-mining'], { stdio: 'ignore' })
     for (let i = 0; i < 50; i++) {
       try {
-        await publicClient.getChainId()
+        // Its clock can be a second slow, and then a block would seem older than a payment that was signed just before.
+        await node('evm_increaseTime', [60])
         return
       } catch {
         await new Promise((r) => setTimeout(r, 100))
@@ -310,6 +311,22 @@ describe.skipIf(!hasAnvil)('transaction_status', () => {
       expect((await status(hash)).result).toMatchObject({ hash: other, status: 'success', replaces: hash })
     })
 
+    it('does not say that a payment was not made if the clock of this computer is ahead of the chain', async () => {
+      vi.useFakeTimers({ toFake: ['Date'], now: (Number((await publicClient.getBlock()).timestamp) + 3600) * 1000 })
+      const { pay, status } = await wallet()
+      const before = await balance()
+      const nonce = await nextNonce()
+      const hash = await pay(5n)
+      const other = await inAnotherWallet(nonce, FRIEND, 5n)
+      await mine()
+      const { text, result } = await status(hash)
+      expect((await balance()) - before).toBe(5n)
+      expect(text).toMatch(/^Not known/)
+      expect(text).toContain(other)
+      expect(text).not.toMatch(PAY_AGAIN)
+      expect(result).toMatchObject({ hash, status: 'unknown' })
+    })
+
     describe('and the owner had sent it before this one was signed, because the node was behind and gave its nonce again', () => {
       beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }) })
       /** The owner pays the shop, and a second later the agent asks for the same. */
@@ -327,23 +344,22 @@ describe.skipIf(!hasAnvil)('transaction_status', () => {
         return { older, hash }
       }
 
-      it('says that this one was not made, but that one', async () => {
+      it('does not say whether this one was made: for the server, the owner can also have raised its fee', async () => {
         const { pay, status } = await wallet()
         const { older, hash } = await afterTheOwner(pay)
         const { text, result } = await status(hash)
-        expect(text).toMatch(/^Not executed, and never will be: .* before this one was signed/)
-        expect(text).toContain(`An equal payment that this server has no record of was made: ${older}. Send this one again only if you want to pay in addition to that.`)
+        expect(text).toMatch(/^Not known: .* the block seems to be older than this request/)
+        expect(text).toContain(older)
         expect(text).not.toMatch(PAY_AGAIN)
-        expect(result).toMatchObject({ hash, status: 'replaced', replacedBy: older, equalPayments: [{ hash: older, status: 'success' }] })
-        expect(result.equalPayments).toHaveLength(1)
+        expect(result).toMatchObject({ hash, status: 'unknown' })
       })
 
       it('says that neither was made if that one failed', async () => {
         const { pay, status } = await wallet()
         const { older, hash } = await afterTheOwner(pay, false)
         const { text, result } = await status(hash)
-        expect(text).toMatch(PAY_AGAIN)
-        expect(result).toMatchObject({ hash, status: 'replaced', replacedBy: older })
+        expect(text).toMatch(/^Reverted .* nothing was paid/)
+        expect(result).toMatchObject({ hash: older, status: 'reverted', replaces: hash })
         expect(result.equalPayments).toBeUndefined()
       })
 
@@ -352,22 +368,20 @@ describe.skipIf(!hasAnvil)('transaction_status', () => {
         const { older, hash } = await afterTheOwner(pay)
         between((method) => (method === 'eth_getTransactionReceipt' ? { result: null } : undefined))
         const { text, result } = await status(hash)
+        expect(text).toContain(older)
         expect(text).not.toMatch(PAY_AGAIN)
-        expect(result).toMatchObject({ hash, status: 'replaced', equalPayments: [{ hash: older, status: 'unknown' }] })
+        expect(result).toMatchObject({ hash, status: 'unknown' })
       })
 
-      it('also names that one for an equal payment that failed', async () => {
+      it('says that this one may have been made if an equal payment before it failed', async () => {
         const { pay, status } = await wallet()
         const failed = await pay(5n, { to: SHOP })
         await takes(SHOP, false)
         await mine()
-        const { older } = await afterTheOwner(pay)
+        const { hash } = await afterTheOwner(pay)
         const { text, result } = await status(failed)
-        expect(text).toContain(`An equal payment that this server has no record of was made: ${older}. Send this one again only if`)
-        expect(result).toMatchObject({ hash: failed, status: 'reverted', equalPayments: [{ hash: older, status: 'success' }] })
-        const made = await pay(5n, { to: SHOP }) // the owner may have paid for something else, but the agent has not
-        await mine()
-        expect((await status(failed)).result.equalPayments).toMatchObject([{ hash: older, status: 'success' }, { hash: made, status: 'success' }])
+        expect(text).toContain(`may have been made or can still go through: ${hash}. Send this one again only if`)
+        expect(result).toMatchObject({ hash: failed, status: 'reverted', equalPayments: [{ hash, status: 'unknown' }] })
       })
     })
 

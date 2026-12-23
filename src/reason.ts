@@ -13,10 +13,10 @@ const forms = (piece: string) => {
 function parts(url: string): string[] {
   // Errors have a wrong URL, for example one without a scheme, as it is.
   const { hostname = '', pathname = '', search = '', username = '', password = '' }: Partial<URL> = URL.canParse(url) ? new URL(url) : {}
-  const values = [username, password, ...pathname.split('/'), ...search.slice(1).split('&').map((pair) => pair.slice(pair.indexOf('=') + 1))]
+  const values = [username, ...pathname.split('/'), ...search.slice(1).split('&').map((pair) => pair.slice(pair.indexOf('=') + 1))]
   const login = attempt(() => btoa(decodeURIComponent(`${username}:${password}`))) // as in the Authorization header
   return [
-    ...[url, pathname + search, pathname, /\W/.test(hostname) ? hostname : ''].filter((piece) => piece.length > 1).flatMap(forms),
+    ...[url, pathname + search, pathname, /\W/.test(hostname) ? hostname : '', password].filter((piece) => piece.length > 1).flatMap(forms),
     // Shorter words, like "v2" or the host in http://node:8545, are no secrets, and the text needs them.
     ...[...values, login, ...url.split(/[^\w-]+/)].flatMap(forms).filter((word) => word.length >= 8),
   ]

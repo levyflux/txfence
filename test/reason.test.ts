@@ -71,6 +71,7 @@ describe('the reason of an error', () => {
     ['is escaped as in JSON', 'https://node.example/?key=aB3+dE6/gH9=', 'aB3+dE6\\/gH9='],
     ['is a password', 'https://me:pa55.w0rd@node.example', 'pa55.w0rd'],
     ['is a password with a percent sign', 'https://me:pa55%w0rd@node.example', 'pa55%w0rd'],
+    ['is a short password', 'https://me:pa55@node.example', 'pa55'],
     ['is a password in a header', 'https://me:pa55%20w0rd@node.example', btoa('me:pa55 w0rd')],
     ['is in a URL without a scheme', 'node.example/v2/ab12cd.ef', 'node.example/v2/ab12cd.ef'],
   ])('does not repeat a key that %s', (_, url, key) => {

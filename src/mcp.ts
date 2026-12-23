@@ -31,7 +31,7 @@ import { createFence, findPolicyDenied, type ApprovalRequest, type Approver, typ
 import { viemSimulator } from './simulate.js'
 import { findAsset, fmt, NATIVE_PLACEHOLDER, safeText, type Finding } from './evaluate.js'
 import { reason } from './reason.js'
-import { signedBy, statusOf, timeUp } from './status.js'
+import { doubt, signedBy, statusOf, timeUp } from './status.js'
 import type { AuditEntry, AuditRecord } from './audit.js'
 import type { Intent } from './decode.js'
 import type { AssetRule } from './policy.js'
@@ -123,7 +123,7 @@ export function describeIntent(intent: Intent, assets: AssetRule[]): string {
 const reasons = (findings: Finding[]) => findings.filter((f) => f.verdict !== 'allow').map((f) => `- ${f.message}`).join('\n')
 
 /** What the simulation cannot tell a person, as in the limits of the README. Without this, "nothing leaves" would sound like all is well. */
-const UNSEEN = 'The simulation does not show approvals that this transaction gives, ERC-1155 tokens, or an NFT swapped for another of the same collection.'
+const UNSEEN = 'The simulation does not show approvals that this transaction gives, ERC-1155 tokens, an NFT swapped for another of the same collection, or a token that does not report what leaves, like a wrapped coin when it is unwrapped.'
 
 /**
  * For the approval form of a transaction: what its simulation saw leave the wallet, a line per asset. The native coin
@@ -327,6 +327,7 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
 
       // Taken from the signed bytes, so it is known even if the node never answers.
       let hash: Hex | undefined
+      let signedAt = 0
       let startClock = () => {}
       let clock: ReturnType<typeof setTimeout> | undefined
       const timeUp = new Promise<void>((resolve) => { startClock = () => { clock = setTimeout(resolve, left()) } })
@@ -336,6 +337,7 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
           const signed = await fence.account.signTransaction(tx, { ...opts, signal })
           if (signal.aborted) throw new Error('the caller stopped waiting, so nothing was sent')
           hash = keccak256(signed)
+          signedAt = Date.now()
           sent.set(signal, hash)
           // Signed late, for example because of a slow approval: the node gets half of the time that the client has left. If the
           // client is still there after the usual limit, it has a longer one, but nobody knows how long that is.
@@ -374,12 +376,16 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
           // because its client had given up on the first call.
           const equal = other?.reason === 'repriced'
           const counts = equal && !heardOf(mined)
+          // If it was signed here, the agent asked again after its client had given up. Otherwise the owner may have paid it before.
+          // Nothing may wait between the look at `reported` and the entry in it: an equal request can get here at the same time.
+          const unsure = counts && status === 'success' && ![...sent.values()].includes(mined) && (await doubt(hash!, signedAt, mined, blockNumber, publicClient))
           if ((other && !counts) || reported.has(mined)) {
             const text = mined === hash // equal requests that get the same nonce and fee are one and the same transaction
               ? `Not executed a second time: ${hash}. An equal request has the same transaction, which is in block ${blockNumber} and counts only once`
               : `Not executed: ${hash}. ${equal ? 'An equal transaction for another request' : 'Another transaction from this wallet'} took its place in block ${blockNumber}: ${mined}`
             return ok(text, { hash, status: 'replaced', blockNumber, replacedBy: mined })
           }
+          if (unsure) return ok(unsure, { hash, status: 'unknown' })
           if (!signal.aborted) reported.add(mined) // otherwise nobody hears this answer, and the agent may ask again
           const note = counts ? `. It took the place of ${hash}: same recipient, amount and data, different fee` : ''
           return ok(`${status === 'success' ? 'Confirmed' : 'Reverted'} in block ${blockNumber}: ${mined}${note}`, { hash: mined, status, blockNumber, ...(counts && { replaces: hash }) })

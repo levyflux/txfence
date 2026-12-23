@@ -13,7 +13,7 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 - **Never exposed:** raw hash signing and EIP-7702 delegation. The guarded account cannot do either.
 - **MCP server included.** Any MCP agent (Claude, Cursor, your own) gets a guarded wallet with one config entry, and approvals pop up in the client for the person, not the model.
 
-> Status: early (0.1.x). 331 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
+> Status: early (0.1.x). 337 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
 ## Give an MCP agent a guarded wallet
 
@@ -203,11 +203,12 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 
 - txfence can only stop what goes through it. If the agent process can read the raw key, it can bypass the fence. Keep the key in a separate process, KMS or HSM.
 - Wallets that sign over JSON-RPC (`eth_sendTransaction` to a browser wallet) cannot be wrapped this way.
-- Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). Approvals granted *inside* a contract call are not yet detected from simulation. It reads `Transfer` events, so it does not see ERC-1155 tokens, and it counts NFTs per collection: one NFT out and another of the same collection in look like no change. The approval form says so.
+- Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). Approvals granted *inside* a contract call are not yet detected from simulation. It reads `Transfer` events, so it does not see ERC-1155 tokens, or a token that leaves without that event, like a wrapped coin when it is unwrapped. It counts NFTs per collection: one NFT out and another of the same collection in look like no change. The approval form says so.
 - Allowances (`approve`, EIP-2612, Permit2 `PermitSingle` and `PermitBatch`) are capped per approval but do not count against `windows`. Only approve spenders you trust.
 - `approve(x, 0)` takes back a token allowance, but on an NFT contract it lets `x` take NFT 0, and the calldata does not show which of the two it is. It passes if the contract is in `assets`, or if `x` is in `recipients` or `contracts`. So if you list an NFT contract in `assets`, anyone can be approved for its NFT 0. Listing it in `contracts` does not do that.
 - If the MCP client gives up before `send_transaction` answers, the agent does not see the hash of a payment that may be out. It is in the audit log, and `transaction_status` needs it.
 - `transaction_status` says that a payment was not made only if it finds what happened instead: that it failed, or which other transaction used its nonce. A node that does not keep the past cannot always show that, and payments signed by txfence 0.1.2 or older have no nonce in the log. The answer then stays `unknown`, and the owner has to look the wallet up in a block explorer.
+- If the owner raises the fee of a payment in another wallet, the server tells by the time of the block that it is this payment, and not an equal one from before. If the block seems to be older than the request, for example because the clock of this computer is fast, the answer is `unknown`, and only the owner can say whether this payment was made. An equal payment that the owner sent just before the request looks like a raised fee if the node did not know it yet and it is mined after the request. The server then takes it for this payment.
 - A payment that the node turned down is in the audit log as signed too. Whoever has seen it can still send it, so for `transaction_status` it stays `unknown` until another transaction has used its nonce.
 - One block is enough for `send_transaction` and `transaction_status` to call a payment made or not made. If the chain drops that block, the answer was wrong.
 - `success` only means that the transaction did not fail. A few tokens refuse a transfer without failing.

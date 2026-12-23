@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.3 (2026-12-22)
+
+Security release. Everyone on 0.1.2 or older should update.
 
 **Calldata with an odd number of digits was checked as one call and signed as another.** viem signs `0x95ea7b3…` as if it were `0x095ea7b3…`. So an unlimited `approve`, written without its first `0`, was checked as a call to an unknown function. The default policy refused it. With `onViolation.unknownContract` set to `ask`, a person was asked to approve that call, and if they did, the unlimited approval was signed, past `approvals.allowUnlimited` and the check of the spender. When you use the library, calldata without `0x` in front did the same, because viem skips the first two characters, whatever they are. Calldata that is not `0x` and whole bytes of hex is now refused (`invalid-calldata`), and the MCP server does not take it as `data`.
 

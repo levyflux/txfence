@@ -7,13 +7,13 @@
     "url": "https://github.com/levyflux/txfence",
     "source": "github"
   },
-  "version": "0.1.2",
+  "version": "0.1.3",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "txfence",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "transport": { "type": "stdio" },
       "packageArguments": [
         { "type": "named", "name": "--policy", "description": "Path to the policy JSON file", "format": "filepath", "isRequired": true },

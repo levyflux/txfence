@@ -161,7 +161,7 @@ const txInput = {
  * The model can see, check and request; only what the policy allows gets signed.
  */
 export function createMcpServer(options: McpOptions): { server: McpServer; fence: Fence } {
-  const server = new McpServer({ name: 'txfence', version: '0.1.2' }, { capabilities: { tools: {} } })
+  const server = new McpServer({ name: 'txfence', version: '0.1.3' }, { capabilities: { tools: {} } })
   const publics = new Map<number, PublicClient>()
   const chains = new Map<number, Chain>()
   /** The transaction of each request that sent one, by the signal of the request. */

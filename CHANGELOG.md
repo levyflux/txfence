@@ -37,6 +37,10 @@
 
 - Library: `ApprovalRequest` has a new optional field `simulation`, as in `CheckResult`, so your own approver can show it too. It is missing for signatures, without a simulator, and when the simulator gives no result.
 
+**A simulation failed when the native coin of a call came back in full.** This happened when a contract sent back all the native coin that came with the call, or when the wallet paid itself. Its balance of the native coin did not change, so `viemSimulator` took the node for one that does not trace native transfers, and the simulation failed. The policy then decided by `simulation.onUnavailable`. By default, it refused the transaction. With `ask`, a person decided without the simulation. With `allow`, the transaction was decided without the check of what the simulation sees leaving the wallet, so a contract that sent the coin back could also move tokens out of the wallet past that check. The MCP server did the same with `--simulate`. `viemSimulator` now looks in the logs of the node for the native coin leaving the wallet, not at the change of its balance. A node that logs none still fails the simulation, also if it logs the coin that comes back, which alone would look like a gain.
+
+- To find out whether it happened to you, look in the audit log for the finding `simulation-unavailable` with `node did not trace native transfers` in its message. If your node traces native transfers, each of them was such a transaction. With `allow`, there is no such finding. Look instead for signed transactions that sent native coin (a `native-transfer`, or a `value` other than `"0"`) and have no `simulation`, and check in a block explorer what left the wallet.
+
 **Approvals on NFT contracts**
 
 - `setApprovalForAll` was allowed on any contract, as long as the operator was in the policy. The NFT contract must now be listed too: in `assets`, or in `contracts` with that function. Taking the right back is always allowed, as before.

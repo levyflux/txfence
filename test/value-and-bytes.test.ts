@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { createWalletClient, custom, encodeFunctionData, getTypesForEIP712Domain, hashTypedData, parseAbi, parseEther, serializeTransaction, serializeTypedData, type Address, type Hex } from 'viem'
+import { createWalletClient, custom, encodeFunctionData, getTypesForEIP712Domain, hashTypedData, parseAbi, parseEther, serializeTransaction, serializeTypedData, toFunctionSelector, type Address, type Hex } from 'viem'
 import { privateKeyToAccount, toAccount } from 'viem/accounts'
 import { base } from 'viem/chains'
-import { createFence, MemoryBudgetStore, PolicyDenied, type PolicyInput } from '../src/index.js'
+import { createFence, MAX_UINT256, MemoryBudgetStore, PolicyDenied, type PolicyInput } from '../src/index.js'
 
 // Anvil's first well-known test key. Public; never holds real funds.
 const inner = privateKeyToAccount('0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80')
@@ -106,6 +106,21 @@ describe('the signer gets what was checked', () => {
     expect(sent.types.EIP712Domain).toEqual(getTypesForEIP712Domain({ domain }))
     expect(hashTypedData(sent)).toBe(hashTypedData(td))
     expect(signature).toBe(await inner.signTypedData(td))
+  })
+
+  it('refuses calldata that is not 0x and whole bytes, which signers read in their own way', async () => {
+    // viem signs `0x95ea7b3…` as `0x095ea7b3…`, and drops the first two characters whatever they are. Read as given,
+    // both would be a call to an unknown function; signed, they are an unlimited approval.
+    const approve = encodeFunctionData({ abi, functionName: 'approve', args: [ATTACKER, MAX_UINT256] })
+    const asked: unknown[] = []
+    const fence = createFence(inner, { policy: policy({ onViolation: { unknownContract: 'ask' } }), approver: async (request) => { asked.push(request); return { approved: true } } })
+    for (const data of [`0x${approve.slice(3)}`, `ab${approve.slice(2)}`, `ab${approve}`, '0x0']) {
+      expect((await fence.check(tx({ to: TOKEN, data }))).verdict).toBe('deny')
+      expect(await codes(fence.account.signTransaction(tx({ to: TOKEN, data })))).toEqual(['invalid-calldata'])
+    }
+    expect(asked).toEqual([])
+    // Capital digits are whole bytes too.
+    await expect(fence.account.signTransaction(tx({ to: PAYABLE, value: 1n, data: `0x${toFunctionSelector('pay()').slice(2).toUpperCase()}` }))).resolves.toMatch(/^0x/)
   })
 
   it('does not ask a person about a domain that is not an address', async () => {

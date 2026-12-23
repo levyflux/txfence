@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { encodeFunctionData, parseAbi, parseEther, type Address } from 'viem'
+import { encodeFunctionData, parseAbi, parseEther, zeroAddress, type Address } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -114,6 +114,33 @@ describe('approvals', () => {
     const { fence } = setup()
     const e = await denied(fence.account.signTransaction(tx({ to: OTHER_TOKEN, data: encodeFunctionData({ abi: erc20, functionName: 'setApprovalForAll', args: [ATTACKER, true] }) })))
     expect(codes(e)).toContain('unknown-operator')
+  })
+
+  it('setApprovalForAll needs a listed NFT contract, not just a listed operator', async () => {
+    const all = (approved: boolean) => tx({ to: OTHER_TOKEN, data: encodeFunctionData({ abi: erc20, functionName: 'setApprovalForAll', args: [ROUTER, approved] }) })
+    const { fence } = setup()
+    expect(codes(await denied(fence.account.signTransaction(all(true))))).toEqual(['unknown-asset'])
+    await expect(fence.account.signTransaction(all(false))).resolves.toMatch(/^0x/)
+
+    const router = basePolicy().contracts!
+    const nft = (fn: string) => ({ chain: C, address: OTHER_TOKEN, functions: [fn] })
+    const as = (over: Partial<PolicyInput>) => setup({}, { ...basePolicy(), ...over }).fence.account.signTransaction(all(true))
+    await expect(as({ assets: [{ id: 'cats', chain: C, address: OTHER_TOKEN }] })).resolves.toMatch(/^0x/)
+    await expect(as({ contracts: [...router, nft('setApprovalForAll(address,bool)')] })).resolves.toMatch(/^0x/)
+    expect(codes(await denied(as({ contracts: [...router, nft('mint()')] })))).toEqual(['unknown-asset'])
+  })
+
+  it('approve(x, 0) passes as a revoke only if the policy knows the token or x: on an NFT contract x could take NFT 0', async () => {
+    const zero = (token: Address, spender: Address) => tx({ to: token, data: encodeFunctionData({ abi: erc20, functionName: 'approve', args: [spender, 0n] }) })
+    const { fence } = setup()
+    const e = await denied(fence.account.signTransaction(zero(OTHER_TOKEN, ATTACKER)))
+    expect(codes(e)).toEqual(['unknown-asset', 'unknown-spender'])
+    expect(e.message).toContain('take NFT 0')
+    await expect(fence.account.signTransaction(zero(USDC, ATTACKER))).resolves.toMatch(/^0x/)
+    await expect(fence.account.signTransaction(zero(OTHER_TOKEN, ROUTER))).resolves.toMatch(/^0x/)
+    await expect(fence.account.signTransaction(zero(OTHER_TOKEN, zeroAddress))).resolves.toMatch(/^0x/) // nobody can take it
+    const nft = setup({}, { ...basePolicy(), contracts: [{ chain: C, address: OTHER_TOKEN, functions: ['setApprovalForAll(address,bool)'] }] })
+    expect(codes(await denied(nft.fence.account.signTransaction(zero(OTHER_TOKEN, ATTACKER))))).toContain('unknown-spender')
   })
 
   it('treats an EIP-2612 permit signature as an approval', async () => {
@@ -279,6 +306,18 @@ describe('simulation', () => {
     expect(codes(await denied(setup({ simulator: sim({ reverted: true, changes: [] }) }).fence.account.signTransaction(call())))).toContain('simulation-reverted')
   })
 
+  // A person reads this before approving, so a contract must not be able to add lines either.
+  it.each<[string, (why: string) => Parameters<typeof sim>[0]]>([
+    ['failed', (why) => new Error(why)],
+    ['reverted', (why) => ({ reverted: true, revertReason: why, changes: [] })],
+  ])('says on one line why a simulation %s, without the URL of the service', async (what, result) => {
+    const { fence, audit } = setup({ simulator: sim(result('no answer from https://simulate.example/k3yAbCdEf0123456789\nfor project s3cr3t-pr0j3ct')), secretUrls: ['https://simulate.example/s3cr3t-pr0j3ct'] })
+    const why = `simulation ${what}: no answer from [hidden] for project [hidden]`
+    expect((await denied(fence.account.signTransaction(call()))).findings.map((f) => f.message)).toContain(why)
+    expect(audit.entries[0].findings.map((f) => f.message)).toContain(why)
+    expect((await fence.check(call())).simulation?.revertReason).toBe(what === 'reverted' ? 'no answer from [hidden] for project [hidden]' : undefined)
+  })
+
   it('check() is a dry run that charges nothing', async () => {
     const store = new MemoryBudgetStore()
     const { fence, audit } = setup({ store })
@@ -311,6 +350,66 @@ describe('audit log', () => {
     const text = await readFile(path, 'utf8')
     await writeFile(path, text.replace('"outcome":"denied"', '"outcome":"signed"'))
     expect(await verifyAuditLog(path)).toMatchObject({ ok: false, brokenAt: 2 })
+  })
+})
+
+describe('what the audit log says about a signed transaction', () => {
+  const sameCall = async (over: Record<string, unknown>) => {
+    const { assets, ...policy } = basePolicy()
+    const { fence, audit } = setup({}, { ...policy, assets: [...assets!, { id: 'other', chain: C, address: OTHER_TOKEN, perTx: '5' }] })
+    for (const t of [usdcTransfer(TREASURY, 5n), { ...usdcTransfer(TREASURY, 5n), ...over }]) await fence.account.signTransaction(t)
+    return audit.entries[0].callHash === audit.entries[1].callHash
+  }
+
+  it('has the nonce that was signed, even if the signer fills in its own', async () => {
+    const { fence, audit } = setup()
+    await fence.account.signTransaction(tx({ to: TREASURY, value: 1n }))
+    await fence.account.signTransaction({ to: TREASURY, value: 1n, chainId: CHAIN, type: 'legacy', nonce: 7, gas: 21_000n, gasPrice: 1n })
+    expect(audit.entries.map((e) => e.nonce)).toEqual([0, 7])
+
+    const own = new MemoryAuditLog()
+    const signer = { ...inner, signTransaction: (t: any) => inner.signTransaction({ ...t, nonce: 41 }) } as typeof inner
+    await createFence(signer, { policy: basePolicy(), audit: own }).account.signTransaction(tx({ to: TREASURY, value: 1n }))
+    expect(own.entries[0].nonce).toBe(41)
+  })
+
+  it('tells a transaction with another fee from one that does something else', async () => {
+    expect(await sameCall({ maxFeePerGas: 9n, gas: 200_000n, nonce: 1 })).toBe(true)
+    expect(await sameCall(usdcTransfer(TREASURY, 6n))).toBe(false)
+    expect(await sameCall({ to: OTHER_TOKEN })).toBe(false)
+    expect(await sameCall({ to: ROUTER, data: encodeFunctionData({ abi: parseAbi(['function swap(address,uint256)']), functionName: 'swap', args: [TREASURY, 5n] }) })).toBe(false)
+    expect(await sameCall({ to: TREASURY, data: undefined, value: 1n })).toBe(false)
+  })
+
+  it('says nothing about a signature or a refused request', async () => {
+    const { fence, audit } = setup({}, { ...basePolicy(), messages: { personal: 'allow' } })
+    await fence.account.signMessage({ message: 'gm' })
+    await denied(fence.account.signTransaction(tx({ to: ATTACKER, value: 1n })))
+    for (const e of audit.entries) expect([e.nonce, e.callHash]).toEqual([undefined, undefined])
+  })
+
+  it('does not stop a signature in a format it cannot read', async () => {
+    const { audit } = setup()
+    const signer = { ...inner, signTransaction: async () => '0x99aa' } as unknown as typeof inner
+    expect(await createFence(signer, { policy: basePolicy(), audit }).account.signTransaction(tx({ to: TREASURY, value: 1n }))).toBe('0x99aa')
+    expect(audit.entries[0]).toMatchObject({ outcome: 'signed' })
+    expect(audit.entries[0].nonce).toBeUndefined()
+  })
+
+  it('can be read back, and still passes the check next to entries of older versions', async () => {
+    const path = join(await mkdtemp(join(tmpdir(), 'txfence-')), 'audit.jsonl')
+    const old = new FileAuditLog(path)
+    expect(await old.read()).toEqual([])
+    await old.append({ at: 'then', method: 'signTransaction', account: inner.address, intents: [], verdict: 'allow', findings: [], outcome: 'signed', result: '0x01' })
+    const audit = new FileAuditLog(path)
+    await createFence(inner, { policy: basePolicy(), audit }).account.signTransaction(tx({ to: TREASURY, value: 1n, nonce: 3 }))
+    expect((await audit.read()).map((e) => [e.at === 'then', e.nonce])).toEqual([[true, undefined], [false, 3]])
+    expect(await verifyAuditLog(path)).toMatchObject({ ok: true, entries: 2 })
+    const text = await readFile(path, 'utf8')
+    await writeFile(path, text + '{"at":"cut o')
+    expect(await audit.read()).toHaveLength(2)
+    await writeFile(path, text.replace('{', '')) // it could be the line that somebody asks for
+    await expect(audit.read()).rejects.toThrow('line 1 of the audit log')
   })
 })
 

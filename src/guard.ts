@@ -1,9 +1,10 @@
 import { bytesToHex, getTypesForEIP712Domain, keccak256, serializeTransaction, type Address, type LocalAccount, type SignableMessage, type TransactionSerializable } from 'viem'
 import { toAccount } from 'viem/accounts'
-import { decodeTransaction, decodeTypedDataAll, type Intent } from './decode.js'
+import { decodeTransaction, decodeTypedDataAll, identify, type Intent } from './decode.js'
 import { combine, evaluateEffects, evaluateIntent, evaluateSignature, fmt, type Finding, type Spend, type Verdict } from './evaluate.js'
 import { parsePolicy, type Policy, type PolicyInput } from './policy.js'
 import { MemoryBudgetStore, type BudgetStore, type Charge } from './budget.js'
+import { reason, redact } from './reason.js'
 import type { AuditRecord, AuditSink } from './audit.js'
 import type { SimulationResult, Simulator } from './simulate.js'
 
@@ -12,6 +13,11 @@ export interface ApprovalRequest {
   account: Address
   intents: Intent[]
   findings: Finding[]
+  /**
+   * What the simulation of a transaction saw, as in `CheckResult`: net balance changes of this account. Missing for
+   * signatures, without a simulator, and if the simulator gave no result.
+   */
+  simulation?: SimulationResult
 }
 
 export interface ApprovalResponse {
@@ -93,6 +99,8 @@ export interface GuardOptions {
   approver?: Approver
   /** Check simulated balance changes, not just decoded calldata. */
   simulator?: Simulator
+  /** URLs with a key in them, for example the one of your node. When something fails, they are hidden in findings and in the audit log, also in parts. A key of less than 8 characters is hidden only as a part of the whole path, not on its own. */
+  secretUrls?: string[]
   now?: () => number
 }
 
@@ -176,6 +184,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
     if (options.simulator && tx.to && base.verdict !== 'deny') {
       try {
         simulation = await options.simulator.simulate({ account: address, chainId: Number(tx.chainId), to: tx.to, value: tx.value ?? 0n, data: tx.data })
+        if (simulation.revertReason) simulation = { ...simulation, revertReason: redact(simulation.revertReason, options.secretUrls) }
         if (simulation.reverted && policy.simulation.onRevert !== 'allow') {
           findings.push({ code: 'simulation-reverted', verdict: policy.simulation.onRevert, message: `simulation reverted${simulation.revertReason ? `: ${simulation.revertReason}` : ''}` })
         }
@@ -184,7 +193,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
         spends = effects.spends
       } catch (error: any) {
         if (policy.simulation.onUnavailable !== 'allow') {
-          findings.push({ code: 'simulation-unavailable', verdict: policy.simulation.onUnavailable, message: `simulation failed: ${error?.shortMessage ?? error?.message ?? error}` })
+          findings.push({ code: 'simulation-unavailable', verdict: policy.simulation.onUnavailable, message: `simulation failed: ${reason(error, options.secretUrls)}` })
         }
       }
     }
@@ -228,9 +237,9 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
         verdict = 'deny'
       } else {
         try {
-          approval = await options.approver({ method, account: address, intents, findings })
+          approval = await options.approver({ method, account: address, intents, findings, ...(simulation && { simulation }) })
         } catch (error: any) {
-          approval = { approved: false, note: `approver failed: ${error?.message ?? error}` }
+          approval = { approved: false, note: `approver failed: ${reason(error, options.secretUrls)}` }
         }
         if (!approval.approved) {
           findings.push({ code: 'approval-refused', verdict: 'deny', message: approval.note ?? 'a human refused this request' })
@@ -254,18 +263,18 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
 
     try {
       const result = await sign()
-      await log({ method, intents, verdict: checked.verdict, findings, approval, outcome: 'signed', result: keccak256(result as `0x${string}`), simulation: sim })
+      await log({ method, intents, verdict: checked.verdict, findings, approval, outcome: 'signed', result: keccak256(result as `0x${string}`), ...(method === 'signTransaction' && identify(result as `0x${string}`)), simulation: sim })
       return result
     } catch (error: any) {
       await store.release(reserved.id)
-      await log({ method, intents, verdict: checked.verdict, findings, approval, outcome: 'error', error: String(error?.message ?? error), simulation: sim })
+      await log({ method, intents, verdict: checked.verdict, findings, approval, outcome: 'error', error: reason(error, options.secretUrls), simulation: sim })
       throw error
     }
   }
 
   const account = toAccount({
     address: inner.address,
-    async signTransaction(input, opts) {
+    async signTransaction(input, opts?: { serializer?: (tx: any) => unknown; signal?: AbortSignal }) {
       const tx = snapshot(input) as any
       if (tx.value !== undefined) tx.value = BigInt(tx.value)
       let checked = await evaluateTx(tx)
@@ -274,7 +283,13 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
         checked = { ...checked, findings, verdict: 'deny' }
       }
       // The serializer decides which bytes get signed, so the caller's is never passed on.
-      return authorize('signTransaction', checked, true, () => inner.signTransaction(tx))
+      return authorize('signTransaction', checked, true, async () => {
+        // An approval, a slow node or the signer can outlast the caller. It may ask again by then, so this one must not pay as well.
+        if (opts?.signal?.aborted) throw new Error('the caller stopped waiting, so nothing was signed')
+        const signed = await inner.signTransaction(tx)
+        if (opts?.signal?.aborted) throw new Error('the caller stopped waiting, so the signature was dropped')
+        return signed
+      })
     },
     async signTypedData(input) {
       const { td, sameDomain } = normalizeTypedData(input)

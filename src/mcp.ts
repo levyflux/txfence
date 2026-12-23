@@ -126,7 +126,7 @@ const txInput = {
   chainId: z.number().int().positive().describe('EVM chain id, e.g. 196 for X Layer'),
   to: z.string().refine((v) => isAddress(v, { strict: false }), 'not an address').describe('Recipient or contract address'),
   value: z.string().regex(/^\d+$/).optional().describe('Native amount in base units (wei), as a decimal string. Default 0.'),
-  data: z.string().refine((v) => isHex(v), 'not hex').optional().describe('Calldata, 0x-prefixed'),
+  data: z.string().refine((v) => isHex(v) && v.length % 2 === 0, 'not whole bytes of hex (0x and an even number of digits)').optional().describe('Calldata: 0x and whole bytes of hex'),
 }
 
 /**

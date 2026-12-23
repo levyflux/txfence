@@ -13,7 +13,7 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 - **Never exposed:** raw hash signing and EIP-7702 delegation. The guarded account cannot do either.
 - **MCP server included.** Any MCP agent (Claude, Cursor, your own) gets a guarded wallet with one config entry, and approvals pop up in the client for the person, not the model.
 
-> Status: early (0.1.x). 319 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
+> Status: early (0.1.x). 322 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
 ## Give an MCP agent a guarded wallet
 

@@ -8,7 +8,7 @@ export type Intent =
   | { kind: 'token-transfer'; chain: string; token: Address; from?: Address; to: Address; amount: bigint; value: bigint; via?: 'eip3009' }
   | { kind: 'token-approval'; chain: string; token: Address; spender: Address; amount: bigint; via: ApprovalVia; value: bigint; /** Final payee named by a Permit2 witness; null when the witness has none we can read. */ payTo?: Address | null }
   | { kind: 'operator-approval'; chain: string; token: Address; operator: Address; approved: boolean; value: bigint }
-  | { kind: 'contract-call'; chain: string; to: Address; selector: Hex; value: bigint; /** A token function whose arguments cannot be decoded. */ malformed?: true }
+  | { kind: 'contract-call'; chain: string; to: Address; selector: Hex; value: bigint; /** A token function whose arguments cannot be decoded. */ malformed?: true; /** Data that is not 0x and whole bytes of hex. Signers read it in their own ways, so what they would sign is not known; `selector` is only how it starts. */ invalidData?: true }
   | { kind: 'contract-creation'; chain: string; value: bigint }
   | { kind: 'personal-message'; message: string }
   | { kind: 'typed-data'; chain?: string; verifyingContract?: Address; domainName?: string; primaryType: string }
@@ -44,6 +44,11 @@ export function decodeTransaction(tx: TxRequest): Intent {
   const to = lower(tx.to)
   const data = tx.data && tx.data !== '0x' ? tx.data : undefined
   if (!data) return { kind: 'native-transfer', chain, to, amount: value }
+  // viem signs an odd number of digits as if a 0 came first, and skips the first two characters whatever they are. So
+  // `0x95ea7b3…` would be checked as an unknown function and signed as approve. Other signers read such data in other ways.
+  if (typeof data !== 'string' || !/^0x(?:[0-9a-fA-F]{2})+$/.test(data)) {
+    return { kind: 'contract-call', chain, to, selector: (typeof data === 'string' ? data.slice(0, 10).toLowerCase() : '0x') as Hex, value, invalidData: true }
+  }
 
   const selector = data.slice(0, 10).toLowerCase() as Hex
   try {

@@ -181,6 +181,10 @@ export function evaluateIntent(policy: Policy, intent: Intent, account: Address)
       break
     }
     case 'contract-call': {
+      if (intent.invalidData) {
+        findings.push({ code: 'invalid-calldata', verdict: 'deny', message: 'calldata is not whole bytes of hex (0x and an even number of digits), so what would be signed depends on the signer' })
+        break
+      }
       if (intent.malformed) findings.push({ code: 'malformed-token-call', verdict: 'deny', message: `arguments of token function ${intent.selector} cannot be decoded` })
       const contract = findContract(policy, intent.chain, intent.to)
       if (!contract) {

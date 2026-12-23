@@ -785,6 +785,49 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     expect((await call('sign_message', { message: 'gm' })).isError).toBe(true)
   })
 
+  describe('calldata with an odd number of digits', () => {
+    // viem signs `0x95ea7b3…` as `0x095ea7b3…`: an unlimited approval for the stranger. Read as given, it calls an unknown function.
+    const token = '0x3333333333333333333333333333333333333333'
+    const data = `0x${`095ea7b3${STRANGER.slice(2).padStart(64, '0')}${toHex(maxUint256).slice(2)}`.slice(1)}`
+    const askedFor: unknown[] = []
+    const approvesAll = { policy: { ...policy, onViolation: { unknownContract: 'ask' as const } }, approvals: async (request: unknown) => { askedFor.push(request); return { approved: true } } }
+    let methods: string[] = []
+    beforeEach(() => {
+      askedFor.length = 0
+      methods = []
+      // anvil refuses such data, so there the server fails before it signs anything. This plays a node that reads it the way viem signs it.
+      const real = globalThis.fetch
+      const pad = (v: unknown) => (typeof v === 'string' && /^0x[0-9a-f]+$/i.test(v) && v.length % 2 ? `0x0${v.slice(2)}` : v)
+      vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+        const request = JSON.parse(String(init?.body))
+        methods.push(request.method)
+        for (const p of request.params ?? []) if (p && typeof p === 'object') for (const k of ['data', 'input']) if (k in p) p[k] = pad(p[k])
+        return real(url, { ...init, body: JSON.stringify(request) })
+      })
+    })
+    afterEach(() => vi.restoreAllMocks())
+
+    it('send_transaction refuses it, even if a person would approve calls to unknown contracts', async () => {
+      const audit = new MemoryAuditLog()
+      const { call } = await connect({ audit, ...approvesAll })
+      const sent = await call('send_transaction', { chainId: 31337, to: token, data })
+      expect(sent.isError).toBe(true)
+      expect(sent.content[0].text).toContain('whole bytes')
+      expect(methods).not.toContain('eth_sendRawTransaction')
+      expect(askedFor).toEqual([])
+      expect(audit.entries.filter((e) => e.outcome === 'signed')).toEqual([])
+    })
+
+    it('check_transaction does not offer it to a person', async () => {
+      const { call } = await connect(approvesAll)
+      const checked = await call('check_transaction', { chainId: 31337, to: token, data })
+      expect(checked.isError).toBe(true)
+      expect(checked.content[0].text).toContain('whole bytes')
+      expect(checked.content[0].text).not.toContain('Needs human approval')
+      expect(askedFor).toEqual([])
+    })
+  })
+
   it('runs as a stdio server from the command line', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'txfence-cli-'))
     await writeFile(join(dir, 'policy.json'), JSON.stringify(policy))

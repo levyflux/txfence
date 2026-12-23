@@ -13,6 +13,11 @@ export interface ApprovalRequest {
   account: Address
   intents: Intent[]
   findings: Finding[]
+  /**
+   * What the simulation of a transaction saw, as in `CheckResult`: net balance changes of this account. Missing for
+   * signatures, without a simulator, and if the simulator gave no result.
+   */
+  simulation?: SimulationResult
 }
 
 export interface ApprovalResponse {
@@ -232,7 +237,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
         verdict = 'deny'
       } else {
         try {
-          approval = await options.approver({ method, account: address, intents, findings })
+          approval = await options.approver({ method, account: address, intents, findings, ...(simulation && { simulation }) })
         } catch (error: any) {
           approval = { approved: false, note: `approver failed: ${reason(error, options.secretUrls)}` }
         }

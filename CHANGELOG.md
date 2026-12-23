@@ -33,6 +33,10 @@
 - To find out if this happened to you, look in the audit log for requests that a person approved (`"approved": true`), with an intent of kind `token-transfer`, `token-approval` or `operator-approval` and a `value` other than `"0"`.
 - If a person declines a request, the reason is now `human declined`. Before, it was misspelled `human declineed`.
 
+**MCP server: the approval form did not show what the simulation saw leaving the wallet.** With `--simulate`, a contract call that the policy allows can also take tokens from the wallet, for example 200 usd along with 0.6 ETH. Unless that broke a rule, the form only said `Call … with 0.6 eth`. For a transaction, the form now lists what leaves the wallet in the simulation, a line per asset: assets of the policy with their `decimals`, other tokens in base units. If nothing does, it says that nothing leaves but the network fee. Either way, it then says what the simulation does not show: approvals that the transaction gives, ERC-1155 tokens, and an NFT swapped for another of the same collection. If the simulation reverted or failed, the form says so instead. Without `--simulate`, and for signatures, the form is as before.
+
+- Library: `ApprovalRequest` has a new optional field `simulation`, as in `CheckResult`, so your own approver can show it too. It is missing for signatures, without a simulator, and when the simulator gives no result.
+
 **Approvals on NFT contracts**
 
 - `setApprovalForAll` was allowed on any contract, as long as the operator was in the policy. The NFT contract must now be listed too: in `assets`, or in `contracts` with that function. Taking the right back is always allowed, as before.

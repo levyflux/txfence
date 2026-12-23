@@ -13,7 +13,7 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 - **Never exposed:** raw hash signing and EIP-7702 delegation. The guarded account cannot do either.
 - **MCP server included.** Any MCP agent (Claude, Cursor, your own) gets a guarded wallet with one config entry, and approvals pop up in the client for the person, not the model.
 
-> Status: early (0.1.x). 322 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
+> Status: early (0.1.x). 331 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
 ## Give an MCP agent a guarded wallet
 
@@ -42,7 +42,7 @@ The agent gets six tools:
 | `sign_typed_data` | EIP-712; permits and Permit2 are checked as approvals |
 | `sign_message` | Plain messages, only if the policy allows them |
 
-When the policy says `ask`, the server asks the person through [MCP elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation): a form in the client showing what will be signed and why it needs approval. Clients without elicitation get a refusal, never a silent yes. Refusals come back as tool errors with the reasons and "do not retry this request in another form". When something else fails, the agent gets a short reason in the words of the node. The RPC URL, which often has an API key in it, and signed transactions are taken out of it.
+When the policy says `ask`, the server asks the person through [MCP elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation): a form in the client showing what will be signed and why it needs approval. With `--simulate`, it also lists what leaves the wallet in the simulation. Clients without elicitation get a refusal, never a silent yes. Refusals come back as tool errors with the reasons and "do not retry this request in another form". When something else fails, the agent gets a short reason in the words of the node. The RPC URL, which often has an API key in it, and signed transactions are taken out of it.
 
 `send_transaction` waits for the result. But once the payment is signed, it answers before clients built on the official TypeScript SDK give up, which is after 60 s by default. If the result is not known by then, or the node does not say whether it took the payment, the answer is not an error: it has the hash, `status: "unknown"` and a warning not to send the payment again. If your client gives up sooner, raise its timeout.
 
@@ -194,7 +194,7 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 2. **Evaluate** each intent against the policy. Pure function, no I/O.
 3. **Simulate** (optional) and check every outflow of the account against the assets and their limits.
 4. **Check budgets and rate limits** against the store.
-5. The worst finding wins: `deny`, otherwise `ask` the approver, otherwise `allow`.
+5. The worst finding wins: `deny`, otherwise `ask` the approver, otherwise `allow`. The approver gets the intents, the findings and, if the transaction was simulated, the simulation.
 6. **Reserve** the budget atomically, **sign** with the inner account, **log** the decision. A failed signature releases the reservation.
 
 `fence.check(tx)` runs steps 1–5 without signing or charging, for previews and tests.
@@ -203,7 +203,7 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 
 - txfence can only stop what goes through it. If the agent process can read the raw key, it can bypass the fence. Keep the key in a separate process, KMS or HSM.
 - Wallets that sign over JSON-RPC (`eth_sendTransaction` to a browser wallet) cannot be wrapped this way.
-- Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). Approvals granted *inside* a contract call are not yet detected from simulation.
+- Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). Approvals granted *inside* a contract call are not yet detected from simulation. It reads `Transfer` events, so it does not see ERC-1155 tokens, and it counts NFTs per collection: one NFT out and another of the same collection in look like no change. The approval form says so.
 - Allowances (`approve`, EIP-2612, Permit2 `PermitSingle` and `PermitBatch`) are capped per approval but do not count against `windows`. Only approve spenders you trust.
 - `approve(x, 0)` takes back a token allowance, but on an NFT contract it lets `x` take NFT 0, and the calldata does not show which of the two it is. It passes if the contract is in `assets`, or if `x` is in `recipients` or `contracts`. So if you list an NFT contract in `assets`, anyone can be approved for its NFT 0. Listing it in `contracts` does not do that.
 - If the MCP client gives up before `send_transaction` answers, the agent does not see the hash of a payment that may be out. It is in the audit log, and `transaction_status` needs it.

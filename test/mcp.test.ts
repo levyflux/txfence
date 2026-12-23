@@ -753,6 +753,161 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     })
   })
 
+  describe('what a simulation sees leaving the wallet', () => {
+    const USD = '0x7777777777777777777777777777777777777777' as Address // in the policy, with decimals
+    const PTS = '0x8888888888888888888888888888888888888888' as Address // in the policy, without decimals
+    const JUNK = '0x9999999999999999999999999999999999999999' as Address // not in the policy
+    const NFT = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' as Address // not in the policy
+    const GIFT = '0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' as Address // gives tokens to the wallet
+    const SHOP = '0x5555555555555555555555555555555555555555' as Address // takes 200 usd
+    const MIXED = '0x5555555555555555555555555555555555555556' as Address // takes a bit of everything, gives some back
+    const FAUCET = '0x5555555555555555555555555555555555555557' as Address // only gives
+    const selector = (signature: string) => keccak256(toHex(signature)).slice(0, 10) as Hex
+    const pay = selector('pay()')
+    const UNSEEN = 'The simulation does not show approvals that this transaction gives, ERC-1155 tokens, or an NFT swapped for another of the same collection.'
+
+    // Contracts of a few bytes, put on the node as they are. Transfer(address,address,uint256) is what the simulation reads.
+    const TRANSFER = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
+    const word = (n: bigint) => toHex(n, { size: 32 }).slice(2)
+    /** A token that, however it is called, reports `amount` going from the wallet that signed (tx.origin) to its caller, or the other way. */
+    const token = (amount: bigint, way: 'out' | 'in' = 'out') => `0x7f${word(amount)}600052${way === 'out' ? '3332' : '3233'}7f${TRANSFER}60206000a300` as Hex
+    /** An NFT contract that reports NFT `id` going from the wallet to its caller. */
+    const nft = (id: bigint) => `0x7f${word(id)}33327f${TRANSFER}60006000a400` as Hex
+    /** A contract that calls each of these in turn. It keeps the native coin that comes with the call. */
+    const calls = (...contracts: Address[]) => `0x${contracts.map((c) => `6000600060006000600073${c.slice(2)}5af150`).join('')}00` as Hex
+    beforeAll(async () => {
+      const code: [Address, Hex][] = [
+        [USD, token(20_000n)], [PTS, token(1_500n)], [JUNK, token(30_000n)], [NFT, nft(7n)], [GIFT, token(50_000n, 'in')],
+        [SHOP, calls(USD)], [MIXED, calls(JUNK, GIFT, NFT, PTS, USD)], [FAUCET, calls(GIFT)],
+      ]
+      for (const [address, bytes] of code) await publicClient.request({ method: 'anvil_setCode', params: [address, bytes] } as any)
+    })
+    afterEach(() => { vi.restoreAllMocks() })
+    /** The node answers eth_simulateV1 with this, and everything else as usual. */
+    function simulationAnswers(answer: Record<string, unknown>) {
+      const real = globalThis.fetch
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const { id, method } = JSON.parse(String(init?.body))
+        return method === 'eth_simulateV1' ? Response.json({ jsonrpc: '2.0', id, ...answer }) : real(url, init)
+      })
+    }
+
+    const shopping = {
+      ...policy,
+      assets: [...policy.assets, { id: 'usd', chain: 'eip155:31337', address: USD, decimals: 2 }, { id: 'pts', chain: 'eip155:31337', address: PTS }],
+      contracts: [SHOP, MIXED, FAUCET].map((address) => ({ chain: 'eip155:31337', address, functions: ['pay()'], allowValue: true })),
+      onViolation: { unknownAsset: 'ask' as const, unknownContract: 'ask' as const },
+      simulation: { onRevert: 'ask' as const, onUnavailable: 'ask' as const },
+    }
+    /** The form that a person gets for this payment. They decline it. */
+    async function form(to: Address, value: string, opts: Partial<McpOptions> = {}, data = pay) {
+      const { call, prompts } = await connect({ policy: shopping, simulate: true, elicit: () => ({ action: 'decline' }), ...opts })
+      expect((await call('send_transaction', { chainId: 31337, to, value, data })).isError).toBe(true)
+      expect(prompts).toHaveLength(1)
+      return prompts[0]
+    }
+
+    it('is on the form, also what the calldata does not say', async () => {
+      const value = parseEther('0.6').toString()
+      expect(await form(SHOP, value)).toBe([
+        'An agent wants this wallet to sign:',
+        `• Call ${pay} on ${SHOP} with 0.6 eth`,
+        '',
+        'In a simulation, this leaves the wallet:',
+        '• 0.6 eth',
+        '• 200 usd',
+        UNSEEN,
+        '',
+        'The policy asks for your approval because:',
+        '- Native value of 0.6 eth is above the approval threshold of 0.5 eth',
+      ].join('\n'))
+      // The answer to the agent stays as it was. It has the simulation in its structured part.
+      const { call } = await connect({ policy: shopping, simulate: true })
+      const checked = await call('check_transaction', { chainId: 31337, to: SHOP, value, data: pay })
+      expect(checked.content[0].text).toBe(`Needs human approval: Call ${pay} on ${SHOP} with 0.6 eth\n- Native value of 0.6 eth is above the approval threshold of 0.5 eth`)
+      expect(checked.structuredContent.simulation.changes).toEqual([{ token: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', diff: '-600000000000000000' }, { token: USD, diff: '-20000' }])
+    })
+
+    it('has a line per asset: the native coin, assets of the policy, then other tokens in base units', async () => {
+      const lines = (await form(MIXED, parseEther('0.6').toString())).split('\n')
+      expect(lines.slice(2, 12)).toEqual([
+        '',
+        'In a simulation, this leaves the wallet:',
+        '• 0.6 eth',
+        '• 1500 pts',
+        '• 200 usd',
+        `• 30000 base units of token ${JUNK}`,
+        `• 1 base unit of token ${NFT}`,
+        UNSEEN,
+        '',
+        'The policy asks for your approval because:',
+      ])
+    })
+
+    it('gives native coin that the policy does not list in base units', async () => {
+      const lines = (await form(SHOP, parseEther('0.6').toString(), { policy: { ...shopping, assets: shopping.assets.slice(1) } })).split('\n')
+      expect(lines.slice(2, 8)).toEqual(['', 'In a simulation, this leaves the wallet:', '• 600000000000000000 base units of the native coin', '• 200 usd', UNSEEN, ''])
+    })
+
+    it('says when nothing leaves the wallet, whatever comes in', async () => {
+      const claim = selector('claim()')
+      expect(await form(FAUCET, '0', {}, claim)).toBe([
+        'An agent wants this wallet to sign:',
+        `• Call ${claim} on ${FAUCET}`,
+        '',
+        'In a simulation, nothing leaves the wallet but the network fee.',
+        UNSEEN,
+        '',
+        'The policy asks for your approval because:',
+        `- function ${claim} on ${FAUCET} is not allowed`,
+      ].join('\n'))
+    })
+
+    // Gas is estimated before anything is signed, so the call has to revert in the simulation only, for example because the state changed.
+    it('says when the simulation reverted, and lists nothing even if the node does', async () => {
+      const outflow = { address: USD, topics: [`0x${TRANSFER}`, `0x${word(BigInt(signer.address))}`, `0x${word(BigInt(SHOP))}`], data: `0x${word(20_000n)}` }
+      simulationAnswers({ result: [{ calls: [{ status: '0x0', returnData: '0x', gasUsed: '0x0', logs: [outflow], error: { code: 3, message: 'execution reverted' } }] }] })
+      const lines = (await form(SHOP, '0')).split('\n')
+      expect(lines.slice(2)).toEqual(['', 'The simulation reverted, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringMatching(/^- simulation reverted: /)])
+    })
+
+    it.each([
+      ['ask', '0', '- simulation failed: '],
+      ['allow', parseEther('0.6').toString(), '- Native value of 0.6 eth is above the approval threshold of 0.5 eth'],
+    ] as const)('says when the simulation failed (onUnavailable: %s)', async (onUnavailable, value, why) => {
+      simulationAnswers({ error: { code: -32601, message: 'the method eth_simulateV1 does not exist/is not available' } })
+      const lines = (await form(SHOP, value, { policy: { ...shopping, simulation: { onRevert: 'ask', onUnavailable } } })).split('\n')
+      expect(lines.slice(2)).toEqual(['', 'The simulation failed, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringContaining(why)])
+    })
+
+    it('is not on the form without --simulate, nor for signatures', async () => {
+      expect(await form(SHOP, parseEther('0.6').toString(), { simulate: false })).toBe(
+        `An agent wants this wallet to sign:\n• Call ${pay} on ${SHOP} with 0.6 eth\n\nThe policy asks for your approval because:\n- Native value of 0.6 eth is above the approval threshold of 0.5 eth`,
+      )
+      const { call, prompts } = await connect({ policy: { ...shopping, messages: { personal: 'ask', otherTypedData: 'ask' } }, simulate: true, elicit: () => ({ action: 'decline' }) })
+      expect((await call('sign_message', { message: 'gm' })).isError).toBe(true)
+      expect((await call('sign_typed_data', { domain: { chainId: 31337, verifyingContract: USD }, types: { Note: [{ name: 'text', type: 'string' }] }, primaryType: 'Note', message: { text: 'gm' } })).isError).toBe(true)
+      expect(prompts).toEqual([
+        'An agent wants this wallet to sign:\n• Sign the message: gm\n\nThe policy asks for your approval because:\n- signing a plain message needs approval under this policy',
+        `An agent wants this wallet to sign:\n• Sign Note for unknown app (${USD})\n\nThe policy asks for your approval because:\n- EIP-712 Note for ${USD} on eip155:31337 is not allowed`,
+      ])
+    })
+
+    it('is given to your own approver too, as in the result of check()', async () => {
+      const asked: any[] = []
+      const approvals = async (req: any) => { asked.push(req); return { approved: false } }
+      const payment = { chainId: 31337, to: SHOP, value: parseEther('0.6').toString(), data: pay }
+      const simulating = await connect({ policy: { ...shopping, messages: { personal: 'ask' } }, simulate: true, approvals })
+      await simulating.call('send_transaction', payment)
+      await simulating.call('sign_message', { message: 'gm' })
+      await (await connect({ policy: shopping, approvals })).call('send_transaction', payment)
+      expect(asked).toHaveLength(3)
+      expect(asked[0].simulation).toEqual({ reverted: false, changes: [{ token: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', diff: -parseEther('0.6') }, { token: USD, diff: -20_000n }] })
+      expect(asked[1]).not.toHaveProperty('simulation') // a signature
+      expect(asked[2]).not.toHaveProperty('simulation') // no simulator
+    })
+  })
+
   it('denies approval-needing requests when the client cannot ask a person', async () => {
     const { call } = await connect()
     const refused = await call('send_transaction', { chainId: 31337, to: FRIEND, value: parseEther('0.8').toString() })

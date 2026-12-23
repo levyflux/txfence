@@ -29,7 +29,7 @@ import * as knownChains from 'viem/chains'
 import { getNodeError } from 'viem/utils'
 import { createFence, findPolicyDenied, type ApprovalRequest, type Approver, type Fence, type GuardOptions } from './guard.js'
 import { viemSimulator } from './simulate.js'
-import { fmt, safeText, type Finding } from './evaluate.js'
+import { findAsset, fmt, NATIVE_PLACEHOLDER, safeText, type Finding } from './evaluate.js'
 import { reason } from './reason.js'
 import { signedBy, statusOf, timeUp } from './status.js'
 import type { AuditEntry, AuditRecord } from './audit.js'
@@ -122,6 +122,33 @@ export function describeIntent(intent: Intent, assets: AssetRule[]): string {
 
 const reasons = (findings: Finding[]) => findings.filter((f) => f.verdict !== 'allow').map((f) => `- ${f.message}`).join('\n')
 
+/** What the simulation cannot tell a person, as in the limits of the README. Without this, "nothing leaves" would sound like all is well. */
+const UNSEEN = 'The simulation does not show approvals that this transaction gives, ERC-1155 tokens, or an NFT swapped for another of the same collection.'
+
+/**
+ * For the approval form of a transaction: what its simulation saw leave the wallet, a line per asset. The native coin
+ * comes first, then assets of the policy, then other tokens in base units. Only what goes out: any token can claim to
+ * pay the wallet. A transaction that gets to a person has been simulated, when the server simulates, unless that failed.
+ */
+function outflows(req: ApprovalRequest, policy: Fence['policy']): string[] {
+  const { simulation, intents: [intent] } = req
+  if (!simulation) return ['The simulation failed, so it does not show what would leave the wallet.']
+  if (simulation.reverted) return ['The simulation reverted, so it does not show what would leave the wallet.']
+  const chain = ('chain' in intent && intent.chain) || ''
+  const lines = simulation.changes
+    .filter((c) => c.diff < 0n)
+    .map((c) => {
+      const token = c.token.toLowerCase() === NATIVE_PLACEHOLDER ? undefined : (c.token.toLowerCase() as Address)
+      const asset = findAsset(policy, chain, token)
+      const amount = -c.diff
+      const text = asset ? fmt(asset, amount) : `${amount} base unit${amount === 1n ? '' : 's'} of ${token ? `token ${token}` : 'the native coin'}`
+      return { order: !token ? 0 : asset ? 1 : 2, text }
+    })
+    .sort((a, b) => a.order - b.order)
+  if (!lines.length) return ['In a simulation, nothing leaves the wallet but the network fee.', UNSEEN]
+  return ['In a simulation, this leaves the wallet:', ...lines.map((l) => `• ${l.text}`), UNSEEN]
+}
+
 const txInput = {
   chainId: z.number().int().positive().describe('EVM chain id, e.g. 196 for X Layer'),
   to: z.string().refine((v) => isAddress(v, { strict: false }), 'not an address').describe('Recipient or contract address'),
@@ -159,6 +186,7 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
         'An agent wants this wallet to sign:',
         ...req.intents.map((i) => `• ${describeIntent(i, fence.policy.assets)}`),
         '',
+        ...(options.simulate && req.method === 'signTransaction' ? [...outflows(req, fence.policy), ''] : []),
         'The policy asks for your approval because:',
         reasons(req.findings),
       ].join('\n'),

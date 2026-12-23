@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+**MCP server: a payment that was never made could be reported as confirmed.** This happened when another transaction used the nonce of the payment, for example because the owner cancelled it in another wallet. `send_transaction` still answered `Confirmed`, with the hash of the payment that was not made. When it finds the other transaction, it now answers `Not executed`, with `status: "replaced"` and the other hash in `replacedBy`. If the owner only raised the fee, the answer is still `Confirmed`, now with the hash that is on chain and the old one in `replaces`. Two equal requests, for example sent at the same time, can also end up as one and the same transaction. Only one of them is now confirmed, and the other gets `Not executed`. If the client cancelled one of the calls, the other one is confirmed.
+
+**MCP server: a payment that was already sent could look like a failed one.** `send_transaction` waited up to 120 s for the result, but clients built on the official TypeScript SDK give up after 60 s by default. If the node stopped answering or the payment was slow to be mined, the agent saw only a timeout, without the hash. If the connection to the node broke during or after sending, the agent got a plain error. Either way it could pay again.
+
+- Once a payment is signed, the answer is an error only if the node clearly turned the payment down: for example because of insufficient funds, a fee that is too low, or a nonce that another transaction used. If the result is not known, the answer has the hash, `status: "unknown"` and a warning not to send the payment again.
+- Once a payment is signed, `send_transaction` now answers at the latest 55 s after it was called, time for approval included, with or without a result. If it is signed later than 50 s after the call, the node gets up to 5 s from then on, but if it is signed within 60 s, the answer also comes within 60 s.
+- If the client cancels the call before the payment is signed, for example while a person is still deciding, the payment is no longer sent, and it does not use up the budget. The official TypeScript SDK cancels when it times out.
+- Known limit: a client that gives up before the answer comes still does not see the hash. It is in the audit log.
+
+**MCP server: new tool `transaction_status`.** After an `unknown` result, the agent could not find out what became of the payment. Now it can look it up by its hash. The answer is `success`, `reverted`, `replaced`, `pending` or `unknown`. Only `reverted` and `replaced` mean that the payment was not made and never will be, and the tool says so only if it has found the transaction that failed or took its place. If the owner only raised the fee in another wallet, the payment was made: the answer is `success`, with the old hash in `replaces`. If a payment was not made, but an equal one in the log was, or still can be, the answer names that one in `equalPayments`, so that the agent does not pay twice.
+
+- It knows the transactions in the audit log that this wallet signed, also from before a restart with the same `--state`. If you use `createMcpServer` with your own `AuditSink`, add the new optional method `read()`, which gives back every record whose `append` is done, with all its fields. Without it, and with `MemoryAuditLog`, the tool knows payments only until a restart. It then says so in `warning`, and never says that a payment can be sent again.
+- The audit log now has two more fields for each signed transaction: `nonce`, and `callHash`, a hash of the recipient, value and calldata. If your `AuditSink` has a column for each field, add these. Existing logs stay valid. Payments that an older version signed have no nonce there, so their answer can stay `unknown`. Look the wallet up in a block explorer before you send one of them again.
+
+**MCP server: errors gave the agent the RPC URL, and sometimes a signed transaction.** When a tool failed, the agent got the full error text of viem, with the RPC URL and the request. The URL often has an API key in it. When the node turned a payment down, for example because of a rate limit, the request was the signed transaction, and whoever has that can still send it until its nonce is used. The agent now gets a short reason in the words of the node, for example `insufficient funds for gas * price + value`. In it, `[hidden]` stands for URLs, parts of the RPC URL, what a server was asked, and hex data longer than a hash. The audit log gets the same short reason. Before, it could have the URL and the request of a remote signer or an approval function that failed.
+
+- If an agent may have seen such an error, replace the API key of your RPC URL. What is already in an audit log stays there.
+- If `send_transaction` fails before the payment is signed, the answer now starts with `Nothing was sent`.
+- The reason why a simulated transaction reverts is short and on one line too. Before, a contract could add lines of its own to the approval prompt.
+- When you use the library, you still get the errors of viem as they are. Do not pass their `message` to a model. The new option `secretUrls` of `createFence` hides the URL of your node in findings and in the audit log.
+
+**MCP server: the approval form did not show native coin that went along with a token call.** A transaction that pays 500 usd in a token can also send 0.05 ETH to the token contract. The form only said `Send 500 usd of token …`. By default, a policy refuses native coin on a token call, unless the token contract is in `recipients`, or in `contracts` with `allowValue`. If the native coin broke a rule, the form gave the rule as a reason, though not always with the amount. If it broke none, the form did not mention it at all. The form now always shows it, and that the token contract gets it: `Send 500 usd of token <token> to <payee>, and send 0.05 eth to <token>`. The same goes for token approvals and `setApprovalForAll`, and for the answer of `check_transaction`.
+
+- To find out if this happened to you, look in the audit log for requests that a person approved (`"approved": true`), with an intent of kind `token-transfer`, `token-approval` or `operator-approval` and a `value` other than `"0"`.
+- If a person declines a request, the reason is now `human declined`. Before, it was misspelled `human declineed`.
+
+**Approvals on NFT contracts**
+
+- `setApprovalForAll` was allowed on any contract, as long as the operator was in the policy. The NFT contract must now be listed too: in `assets`, or in `contracts` with that function. Taking the right back is always allowed, as before.
+- `approve(x, 0)` was always allowed, because it revokes a token allowance. But on an NFT contract it lets `x` take NFT 0. If the contract is not in `assets` and `x` is not in `recipients` or `contracts`, it is now checked like any other approval. To revoke such an allowance, list the token first. With `"perTx": "0"`, every transfer of it is over the limit.
+- Known limit: on an NFT contract that is listed in `assets`, `approve(x, 0)` still passes for any `x`. Listing the contract in `contracts` instead avoids this.
+
 ## 0.1.2 (2026-12-21)
 
 Security release. Everyone on 0.1.0 or 0.1.1 should update.

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,10 +6,11 @@ import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { createPublicClient, defineChain, http, maxUint256, parseEther, type Address } from 'viem'
+import { ElicitRequestSchema, ErrorCode, McpError, UrlElicitationRequiredError } from '@modelcontextprotocol/sdk/types.js'
+import { createPublicClient, createWalletClient, defineChain, encodeFunctionData, http, keccak256, maxUint256, parseAbi, parseEther, toHex, type Address, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
-import { createMcpServer } from '../src/mcp.js'
+import { anvil as knownAnvil } from 'viem/chains'
+import { createMcpServer, describeIntent, type McpOptions } from '../src/mcp.js'
 import { MemoryAuditLog } from '../src/index.js'
 
 // Local anvil only, with its public test keys.
@@ -22,6 +23,7 @@ const FRIEND = '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC' as Address // anvil 
 const STRANGER = '0x6666666666666666666666666666666666666666' as Address
 const chain = defineChain({ id: 31337, name: 'anvil', nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 }, rpcUrls: { default: { http: [RPC] } } })
 const publicClient = createPublicClient({ chain, transport: http() })
+Object.assign(knownAnvil, { blockTime: 1000 }) // the server then looks for new blocks every 0.5 s instead of every 4 s
 
 const policy = {
   version: 1 as const,
@@ -30,22 +32,23 @@ const policy = {
   recipients: [{ address: FRIEND, label: 'friend' }],
 }
 
-type Elicit = (message: string) => { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }
+type Answer = { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }
+type Elicit = (message: string) => Answer | Promise<Answer>
 
-async function connect(opts: { elicit?: Elicit; audit?: MemoryAuditLog } = {}) {
-  const { server } = createMcpServer({ signer, policy, rpc: { 31337: RPC }, audit: opts.audit })
-  const client = new Client({ name: 'test-agent', version: '1.0.0' }, { capabilities: opts.elicit ? { elicitation: { form: {} } } : {} })
+async function connect({ elicit, ...opts }: Partial<McpOptions> & { elicit?: Elicit } = {}) {
+  const { server } = createMcpServer({ signer, policy, rpc: { 31337: RPC }, ...opts })
+  const client = new Client({ name: 'test-agent', version: '1.0.0' }, { capabilities: elicit ? { elicitation: { form: {} } } : {} })
   const prompts: string[] = []
-  if (opts.elicit) {
+  if (elicit) {
     client.setRequestHandler(ElicitRequestSchema, async (req) => {
       const message = (req.params as { message: string }).message
       prompts.push(message)
-      return opts.elicit!(message)
+      return elicit(message)
     })
   }
   const [a, b] = InMemoryTransport.createLinkedPair()
   await Promise.all([server.connect(a), client.connect(b)])
-  const call = async (name: string, args: Record<string, unknown> = {}) => (await client.callTool({ name, arguments: args })) as { isError?: boolean; content: { text: string }[]; structuredContent?: any }
+  const call = async (name: string, args: Record<string, unknown> = {}, options?: { timeout?: number; signal?: AbortSignal }) => (await client.callTool({ name, arguments: args }, undefined, options)) as { isError?: boolean; content: { text: string }[]; structuredContent?: any }
   return { client, call, prompts }
 }
 
@@ -67,7 +70,7 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
   it('lists its tools with read-only and destructive hints', async () => {
     const { client } = await connect()
     const { tools } = await client.listTools()
-    expect(tools.map((t) => t.name).sort()).toEqual(['check_transaction', 'send_transaction', 'sign_message', 'sign_typed_data', 'wallet_info'])
+    expect(tools.map((t) => t.name).sort()).toEqual(['check_transaction', 'send_transaction', 'sign_message', 'sign_typed_data', 'transaction_status', 'wallet_info'])
     expect(tools.find((t) => t.name === 'wallet_info')?.annotations?.readOnlyHint).toBe(true)
     expect(tools.find((t) => t.name === 'send_transaction')?.annotations?.destructiveHint).toBe(true)
   })
@@ -97,6 +100,586 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     expect(await publicClient.getTransactionCount({ address: signer.address })).toBe(nonce)
   })
 
+  describe('when another transaction takes the place of a payment', () => {
+    const node = (method: string, params: unknown[] = []) => publicClient.request({ method, params } as any)
+    beforeEach(() => node('evm_setAutomine', [false]))
+    afterEach(() => {
+      vi.restoreAllMocks()
+      return node('evm_setAutomine', [true])
+    })
+
+    async function wallet() {
+      const audit = new MemoryAuditLog()
+      const { call } = await connect({ audit })
+      /** Pays 5 wei. Returns once the server has seen the payment waiting to be mined: only then it looks for the receipt a second time. */
+      const pay = async () => {
+        const requests = vi.spyOn(globalThis, 'fetch')
+        const n = audit.entries.length
+        const answer = call('send_transaction', { chainId: 31337, to: FRIEND, value: '5' })
+        const asked = (method: string) => requests.mock.calls.map(([, init]) => JSON.parse(String(init?.body))).filter((r) => r.method === method)
+        await expect.poll(() => asked('eth_getTransactionReceipt').filter((r) => r.params[0] === audit.entries[n]?.result).length, { timeout: 10_000 }).toBe(2)
+        const [raw] = asked('eth_sendRawTransaction')[0].params as [Hex]
+        requests.mockRestore()
+        return { hash: keccak256(raw), raw, answer }
+      }
+      return { call, pay }
+    }
+
+    it.each([
+      { how: 'cancels', by: { to: signer.address, value: 0n }, says: /^Not executed/, paid: 0n, result: (own: string, other: string) => ({ hash: own, status: 'replaced', replacedBy: other }) },
+      { how: 'speeds up', by: { to: FRIEND, value: 5n }, says: /^Confirmed/, paid: 5n, result: (own: string, other: string) => ({ hash: other, status: 'success', replaces: own }) },
+    ])('tells the truth if the owner $how a payment in another wallet', async ({ by, says, paid, result }) => {
+      const { pay } = await wallet()
+      const nonce = await publicClient.getTransactionCount({ address: signer.address })
+      const before = await publicClient.getBalance({ address: FRIEND })
+      const { hash, answer } = await pay()
+      const fee = (await publicClient.estimateFeesPerGas()).maxFeePerGas * 10n
+      const other = await createWalletClient({ account: signer, chain, transport: http() }).sendTransaction({ ...by, nonce, maxFeePerGas: fee, maxPriorityFeePerGas: fee })
+      await node('evm_mine')
+      const { content, structuredContent } = await answer
+      expect((await publicClient.getBalance({ address: FRIEND })) - before).toBe(paid)
+      expect(content[0].text).toMatch(says)
+      expect(content[0].text).toContain(other)
+      expect(structuredContent).toMatchObject(result(hash, other))
+    }, 20_000)
+
+    it('confirms only one of two equal payments that got the same nonce', async () => {
+      const { pay } = await wallet()
+      const before = await publicClient.getBalance({ address: FRIEND })
+      const first = await pay()
+      await node('anvil_dropAllTransactions') // a node that has not heard of the first payment gives its nonce away again
+      await node('evm_mine') // and the fee changes
+      const second = await pay()
+      await node('evm_mine')
+      const [a, b] = await Promise.all([first.answer, second.answer])
+      expect((await publicClient.getBalance({ address: FRIEND })) - before).toBe(5n)
+      expect(a.content[0].text).toMatch(/^Not executed.* An equal transaction/)
+      expect(a.structuredContent).toMatchObject({ hash: first.hash, status: 'replaced', replacedBy: second.hash })
+      expect(b.content[0].text).toMatch(/^Confirmed/)
+      expect(b.structuredContent).toMatchObject({ hash: second.hash, status: 'success' })
+    }, 20_000)
+
+    it('does not confirm a payment if an equal one took its place whose result was unknown until then', async () => {
+      const { pay } = await wallet()
+      const before = await publicClient.getBalance({ address: FRIEND })
+      const real = globalThis.fetch
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const response = await real(url, init)
+        if (JSON.parse(String(init?.body)).method === 'eth_sendRawTransaction') throw new TypeError('fetch failed')
+        return response
+      })
+      const first = await pay()
+      await node('anvil_dropAllTransactions')
+      const requests = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const { id, method } = JSON.parse(String(init?.body))
+        return method === 'eth_getTransactionReceipt' ? Response.json({ jsonrpc: '2.0', id, error: { code: -32000, message: 'header not found' } }) : real(url, init)
+      })
+      await node('evm_mine')
+      expect((await first.answer).structuredContent).toEqual({ hash: first.hash, status: 'unknown' })
+      requests.mockRestore()
+      const second = await pay()
+      await node('anvil_dropAllTransactions')
+      await node('eth_sendRawTransaction', [first.raw])
+      await node('evm_mine')
+      const { content, structuredContent } = await second.answer
+      expect((await publicClient.getBalance({ address: FRIEND })) - before).toBe(5n)
+      expect(content[0].text).toMatch(/^Not executed.* An equal transaction/)
+      expect(structuredContent).toMatchObject({ hash: second.hash, status: 'replaced', replacedBy: first.hash })
+    }, 20_000)
+
+    /** Collects the payments that the node has answered from now on. None goes out before `atOnce` of them are signed. */
+    function answeredPayments(atOnce = 1) {
+      const real = globalThis.fetch
+      const answered: Hex[] = []
+      let signed = 0
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const { method, params } = JSON.parse(String(init?.body))
+        if (method !== 'eth_sendRawTransaction') return real(url, init)
+        signed++
+        await expect.poll(() => signed, { timeout: 10_000 }).toBeGreaterThanOrEqual(atOnce)
+        const response = await real(url, init)
+        answered.push(params[0])
+        return response
+      })
+      return answered
+    }
+
+    it.each<[string, (() => Promise<unknown>)?]>([
+      ['sent at the same time'],
+      ['sent again after the node lost the first', () => node('anvil_dropAllTransactions')],
+    ])('confirms only one of two equal payments that are one and the same transaction: %s', async (_, lose) => {
+      const { call } = await connect()
+      const before = await publicClient.getBalance({ address: FRIEND })
+      const answered = answeredPayments(lose ? 1 : 2)
+      const pay = () => call('send_transaction', { chainId: 31337, to: FRIEND, value: '5' })
+      const first = pay()
+      if (lose) {
+        await expect.poll(() => answered.length, { timeout: 10_000 }).toBe(1)
+        await lose()
+      }
+      const second = pay()
+      await expect.poll(() => answered.length, { timeout: 10_000 }).toBe(2)
+      vi.restoreAllMocks()
+      await node('evm_mine')
+      const [a, b] = (await Promise.all([first, second])).sort((x, y) => x.structuredContent.status.localeCompare(y.structuredContent.status))
+      expect((await publicClient.getBalance({ address: FRIEND })) - before).toBe(5n)
+      const { hash, blockNumber } = b.structuredContent
+      expect(b.structuredContent).toMatchObject({ hash: keccak256(answered[0]), status: 'success' })
+      expect(a.structuredContent).toEqual({ hash, status: 'replaced', blockNumber, replacedBy: hash })
+      expect(a.content[0].text).toMatch(new RegExp(`^Not executed a second time: ${hash}\\. .* in block ${blockNumber} `))
+    }, 20_000)
+
+    // The agent never heard of the first payment. If it hears that the second one was not executed, it pays again.
+    it('confirms the second of two equal payments that are one and the same transaction, if the client gave up on the first', async () => {
+      const { call } = await connect()
+      const before = await publicClient.getBalance({ address: FRIEND })
+      const answered = answeredPayments()
+      const payment = { chainId: 31337, to: FRIEND, value: '5' }
+      const stop = new AbortController()
+      const first = call('send_transaction', payment, { signal: stop.signal })
+      await expect.poll(() => answered.length, { timeout: 10_000 }).toBe(1)
+      stop.abort('a person pressed stop')
+      await expect(first).rejects.toThrow('pressed stop')
+      await node('anvil_dropAllTransactions')
+      const second = call('send_transaction', payment)
+      await expect.poll(() => answered.length, { timeout: 10_000 }).toBe(2)
+      vi.restoreAllMocks()
+      await node('evm_mine')
+      const { content, structuredContent } = await second
+      expect((await publicClient.getBalance({ address: FRIEND })) - before).toBe(5n)
+      expect(content[0].text).toMatch(/^Confirmed/)
+      expect(structuredContent).toMatchObject({ hash: keccak256(answered[0]), status: 'success' })
+    }, 20_000)
+
+    it.each([
+      ['the client gave up on that one', false],
+      ['the node had turned that one down', true],
+    ])('confirms the second of two equal payments if the first took its place although %s', async (_, turnedDown) => {
+      const { call, pay } = await wallet()
+      const before = await publicClient.getBalance({ address: FRIEND })
+      const real = globalThis.fetch
+      let raw: Hex | undefined
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const { id, method, params } = JSON.parse(String(init?.body))
+        const response = await real(url, init)
+        if (method !== 'eth_sendRawTransaction') return response
+        raw = params[0]
+        return turnedDown ? Response.json({ jsonrpc: '2.0', id, error: { code: -32000, message: 'txpool is full' } }) : response
+      })
+      const stop = new AbortController()
+      const first = call('send_transaction', { chainId: 31337, to: FRIEND, value: '5' }, { signal: stop.signal })
+      await expect.poll(() => raw, { timeout: 10_000 }).toBeDefined()
+      if (turnedDown) expect((await first).isError).toBe(true)
+      else {
+        stop.abort('a person pressed stop')
+        await expect(first).rejects.toThrow('pressed stop')
+      }
+      vi.restoreAllMocks()
+      await node('anvil_dropAllTransactions') // the node that is asked next has not heard of it
+      await node('evm_mine') // and the fee changes
+      const second = await pay()
+      await node('anvil_dropAllTransactions')
+      await node('eth_sendRawTransaction', [raw])
+      await node('evm_mine')
+      const { content, structuredContent } = await second.answer
+      expect((await publicClient.getBalance({ address: FRIEND })) - before).toBe(5n)
+      expect(content[0].text).toMatch(/^Confirmed/)
+      expect(structuredContent).toMatchObject({ hash: keccak256(raw!), status: 'success', replaces: second.hash })
+    }, 20_000)
+  })
+
+  describe('when the node does not say what became of a payment', () => {
+    type Request = { id: number; method: string; params: any[] }
+    /**
+     * Stands between the server and the node. `ask` passes the request on, `hang` never answers it, and `sent` tells whether
+     * a payment was handed over before.
+     */
+    type Between = (request: Request, ask: () => Promise<Response>, sent: boolean, hang: () => Promise<Response>) => Response | Promise<Response>
+    const balance = () => publicClient.getBalance({ address: FRIEND })
+    const sending = (r: Request) => r.method === 'eth_sendRawTransaction'
+    const gives = (result: unknown) => ({ id }: Request) => Response.json({ jsonrpc: '2.0', id, result })
+    const says = (code: number, message: string) => ({ id }: Request) => Response.json({ jsonrpc: '2.0', id, error: { code, message } })
+    const lost = () => { throw new TypeError('fetch failed') }
+    /** A payment that a person approves after so many seconds. */
+    const approvedAfter = (seconds: number) => ({ value: parseEther('0.8').toString(), approvals: async () => { await vi.advanceTimersByTimeAsync(seconds * 1000); return { approved: true } } })
+    afterEach(() => {
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+    })
+
+    /** Pays. So many `seconds` pass as soon as the server only waits for the node. After a minute, a client gives up by default. */
+    async function pay(between: Between, { seconds, value = '5', timeout, ...opts }: Partial<McpOptions> & { seconds?: number; value?: string; timeout?: number } = {}) {
+      const { call } = await connect(opts)
+      const before = await balance()
+      const real = globalThis.fetch
+      let hash: Hex | undefined
+      let waits = () => {}
+      const waiting = new Promise<void>((resolve) => { waits = resolve })
+      const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+        const request = JSON.parse(String(init?.body)) as Request
+        const sent = hash !== undefined
+        if (sending(request)) hash = keccak256(request.params[0])
+        let asked = false
+        const answer = between(request, () => { asked = true; return real(url, init) }, sent, () => new Promise((_, reject) => { init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)) }))
+        if (hash && (!asked || request.method === 'eth_blockNumber')) waits()
+        return Promise.resolve(answer)
+      })
+      if (seconds !== undefined) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true })
+      const answer = call('send_transaction', { chainId: 31337, to: FRIEND, value }, timeout ? { timeout } : undefined)
+      if (seconds) {
+        await Promise.race([answer, waiting])
+        await Promise.all([answer, vi.advanceTimersByTimeAsync(seconds * 1000)])
+      }
+      const { isError, content, structuredContent } = await answer
+      vi.useRealTimers()
+      spy.mockRestore()
+      return { isError, text: content[0].text, result: structuredContent, hash: hash!, paid: (await balance()) - before }
+    }
+
+    it('gives the agent the hash before its client gives up, if the node stops answering', async () => {
+      const { isError, text, result, hash, paid } = await pay((_r, ask, sent, hang) => (sent ? hang() : ask()), { seconds: 60 })
+      expect(paid).toBe(5n)
+      expect(isError).toBeFalsy()
+      expect(text).toMatch(/^Sent, but the result is not known yet/)
+      expect(text).toContain(hash)
+      expect(text).toContain('do not send it again')
+      expect(result).toEqual({ hash, status: 'unknown' })
+    }, 20_000)
+
+    it.each<[string, RegExp, Between]>([
+      ['nobody mines the payment', /^Sent, but the result is not known yet/, (_r, ask) => ask()],
+      ['the node has the payment already', /^May have been sent.*already known/, async (r, ask) => { const taken = await ask(); return sending(r) ? says(-32000, 'already known')(r) : taken }],
+    ])('does so too if %s, and it can still go through later', async (_, start, between) => {
+      const node = (method: string, params: unknown[] = []) => publicClient.request({ method, params } as any)
+      await node('evm_setAutomine', [false])
+      try {
+        const { isError, text, result, hash, paid } = await pay(between, { seconds: 60 })
+        expect(paid).toBe(0n)
+        expect(isError).toBeFalsy()
+        expect(text).toMatch(start)
+        expect(result).toEqual({ hash, status: 'unknown' })
+        await node('evm_mine')
+        expect((await publicClient.getTransactionReceipt({ hash })).status).toBe('success')
+      } finally {
+        await node('evm_setAutomine', [true])
+      }
+    }, 20_000)
+
+    it.each<[string, string, Between, ReturnType<typeof approvedAfter>?]>([
+      ['the connection breaks', 'fetch failed', (r, ask) => (sending(r) ? lost() : ask())],
+      ['the node hangs', 'timed out', (r, ask, _sent, hang) => (sending(r) ? hang() : ask())],
+      ['the node hangs, and it took a person 59 s to approve the payment', '', (r, ask, _sent, hang) => (sending(r) ? hang() : ask()), approvedAfter(59)],
+      ['its nonce is used and then the node hangs', 'nonce too low', (r, ask, sent, hang) => (sending(r) ? says(-32000, 'nonce too low')(r) : sent ? hang() : ask())],
+    ])('says so if it cannot tell whether the node took the payment: %s', async (_, reason, between, opts) => {
+      const { isError, text, result, hash, paid } = await pay(between, { seconds: 60, ...opts })
+      expect(paid).toBe(0n)
+      expect(isError).toBeFalsy()
+      expect(text).toMatch(/^May have been sent/)
+      expect(text).toContain(reason)
+      expect(text).toContain(hash)
+      expect(text).toContain('do not send it again')
+      expect(result).toEqual({ hash, status: 'unknown' })
+    }, 20_000)
+
+    /** A node that takes a second to answer. */
+    const slowly = (between: Between): Between => async (r, ...rest) => { if (sending(r)) await vi.advanceTimersByTimeAsync(1_000); return between(r, ...rest) }
+
+    it.each([
+      ['56 s, and most clients give up after 60 s', 56, undefined],
+      ['3 minutes, and the client has more patience than most', 180, 600_000],
+    ])('still says what became of a payment if it took a person %s', async (_, seconds, timeout) => {
+      const good = await pay(slowly((_r, ask) => ask()), { seconds: 0, timeout, ...approvedAfter(seconds) })
+      expect(good.paid).toBe(parseEther('0.8'))
+      expect(good.text).toMatch(/^Confirmed in block/)
+      const bad = await pay(slowly((r, ask) => (sending(r) ? says(-32000, 'insufficient funds for gas * price + value')(r) : ask())), { seconds: 0, timeout, ...approvedAfter(seconds) })
+      expect(bad.isError).toBe(true)
+      expect(bad.text).toContain('insufficient funds')
+    }, 20_000)
+
+    it('does not make a client wait that has only a little more patience than most', async () => {
+      const { text, result, hash, paid } = await pay((_r, ask, sent, hang) => (sent ? hang() : ask()), { seconds: 80, timeout: 80_000, ...approvedAfter(61) })
+      expect(paid).toBe(parseEther('0.8'))
+      expect(text).toMatch(/^Sent, but the result is not known yet/)
+      expect(result).toEqual({ hash, status: 'unknown' })
+    }, 20_000)
+
+    it('waits for a payment that is mined after 30 s, and stops asking for it once it has answered', async () => {
+      const wait = (seconds: number) => {
+        let sentAt = 0, last = 0
+        const between: Between = (r, ask, sent) => {
+          last = Date.now()
+          if (sending(r)) sentAt = last
+          const passed = (last - sentAt) / 1000
+          return !sent || passed > seconds ? ask() : gives(r.method === 'eth_blockNumber' ? toHex(1000 + Math.floor(passed)) : null)(r)
+        }
+        return { between, asked: () => (last - sentAt) / 1000 }
+      }
+      const mined = await pay(wait(30).between, { seconds: 60 })
+      expect(mined.paid).toBe(5n)
+      expect(mined.text).toMatch(/^Confirmed in block/)
+      const { between, asked } = wait(Infinity)
+      expect((await pay(between, { seconds: 120 })).result.status).toBe('unknown')
+      expect(asked()).toBeLessThan(90) // viem finishes the look-up that it has begun
+    }, 20_000)
+
+    it('does not call a payment failed because the node cannot find out about it', async () => {
+      const { isError, text, result, hash, paid } = await pay((r, ask, sent) => (sent && r.method === 'eth_getTransactionReceipt' ? says(-32000, 'header not found')(r) : ask()))
+      expect(paid).toBe(5n)
+      expect(isError).toBeFalsy()
+      expect(text).toMatch(/^Sent, but the result is not known yet.*header not found/)
+      expect(result).toEqual({ hash, status: 'unknown' })
+    })
+
+    it.each<[string, (r: Request) => Response, number?]>([
+      ['the connection breaks', lost],
+      ['a gateway fails', () => new Response('Bad Gateway', { status: 502 })],
+      ['a gateway runs out of time', () => new Response('Request Timeout', { status: 408 })],
+      ['a gateway has an internal error', says(-32603, 'Internal error')],
+      ['the node says "already known"', says(-32000, 'already known')],
+      ['the node says "known transaction"', says(-32003, 'known transaction')],
+      ['the node says "nonce too low"', says(-32000, 'nonce too low')], // because the payment is mined
+      ['the node says "nonce too low" and the next one is behind', says(-32000, 'nonce too low'), 2],
+    ])('finds the payment on chain if %s after the node took it', async (_, answer, behind = 0) => {
+      const { isError, text, result, hash, paid } = await pay(async (r, ask, sent) => {
+        const taken = await ask()
+        return sending(r) ? answer(r) : sent && r.method === 'eth_getTransactionReceipt' && behind-- > 0 ? gives(null)(r) : taken
+      })
+      expect(paid).toBe(5n)
+      expect(isError).toBeFalsy()
+      expect(text).toMatch(/^Confirmed in block/)
+      expect(result).toMatchObject({ hash, status: 'success' })
+    })
+
+    it('says so too if it was told not to wait for the receipt', async () => {
+      const sent = await pay((_r, ask) => ask(), { waitForReceipt: false })
+      expect(sent).toMatchObject({ text: `Sent: ${sent.hash}`, result: { hash: sent.hash } })
+      const unclear = await pay((r, ask) => (sending(r) ? new Response('', { status: 502 }) : ask()), { waitForReceipt: false })
+      expect(unclear.text).toMatch(/^May have been sent.* Reason: HTTP request failed/)
+      expect(unclear.result).toEqual({ hash: unclear.hash, status: 'unknown' })
+    })
+
+    it.each<[string, (r: Request) => Response]>([
+      ['nonce', says(-32000, 'nonce too low')], // because another transaction used it
+      ...['insufficient funds for gas * price + value', 'replacement transaction underpriced', 'exceeds block gas limit', 'oversized data: transaction size 131073, limit 131072',
+        'transaction type not supported', 'future transaction tries to replace pending', 'txpool is full', 'rate limit reached', 'Too Many Requests'].map((message): [string, (r: Request) => Response] => [message, says(-32000, message)]),
+      ...[-32601, -32602, -32003, -32004, -32005, -32007, 429].map((code): [string, (r: Request) => Response] => [`no, because of ${code}`, says(code, `no, because of ${code}`)]),
+      ['429', () => new Response('slow down', { status: 429 })],
+      ['slow down', (r) => new Response(says(-32000, 'slow down')(r).body, { status: 429 })],
+      ['403', () => new Response('Forbidden', { status: 403 })],
+    ])('still reports a payment as failed if the node turns it down: %s', async (reason, answer) => {
+      const { isError, text, paid } = await pay((r, ask, sent) => (sending(r) ? answer(r) : sent ? gives(null)(r) : ask()), { seconds: 60 })
+      expect(paid).toBe(0n)
+      expect(isError).toBe(true)
+      expect(text).toContain(reason)
+      expect(text).not.toContain('do not send it again')
+    }, 20_000)
+
+    it('does not pay if the approval comes after the client gave up', async () => {
+      const audit = new MemoryAuditLog()
+      const before = await balance()
+      let approve = (_: Answer) => {}
+      const { call } = await connect({ audit, elicit: () => new Promise((resolve) => { approve = resolve }) })
+      await expect(call('send_transaction', { chainId: 31337, to: FRIEND, value: parseEther('0.8').toString() }, { timeout: 500 })).rejects.toThrow('Request timed out')
+      approve({ action: 'accept', content: { approve: true } })
+      await expect.poll(() => audit.entries.length).toBe(1)
+      expect(audit.entries[0]).toMatchObject({ outcome: 'error', approval: { approved: true } })
+      expect(audit.entries[0].error).toContain('stopped waiting')
+      expect((await call('wallet_info')).structuredContent.usage[0].left).toBe('5 eth')
+      expect(await balance()).toBe(before)
+    })
+
+    it('does not pay if the client gives up while the signer is at work', async () => {
+      const audit = new MemoryAuditLog()
+      let finish = () => {}
+      const slow = { ...signer, signTransaction: (tx: any) => new Promise<Hex>((resolve) => { finish = () => resolve(signer.signTransaction(tx)) }) } as typeof signer
+      const { call } = await connect({ audit, signer: slow })
+      await expect(call('send_transaction', { chainId: 31337, to: FRIEND, value: '5' }, { timeout: 500 })).rejects.toThrow('Request timed out')
+      const requests = vi.spyOn(globalThis, 'fetch')
+      finish()
+      await expect.poll(() => audit.entries.map((e) => e.outcome)).toEqual(['error'])
+      expect(audit.entries[0].error).toContain('stopped waiting')
+      expect(requests).not.toHaveBeenCalled()
+      requests.mockRestore()
+      expect((await call('wallet_info')).structuredContent.usage[0].left).toBe('5 eth')
+    })
+
+    it('does not pay if the client gives up while the payment is written to the audit log', async () => {
+      let written = () => {}
+      const append = vi.fn(() => new Promise<void>((resolve) => { written = resolve }))
+      const { call } = await connect({ audit: { append } as any })
+      const stop = new AbortController()
+      const answer = call('send_transaction', { chainId: 31337, to: FRIEND, value: '5' }, { signal: stop.signal })
+      await expect.poll(() => append.mock.calls.length, { timeout: 10_000 }).toBe(1)
+      stop.abort('a person pressed stop')
+      await expect(answer).rejects.toThrow('pressed stop')
+      const requests = vi.spyOn(globalThis, 'fetch')
+      await call('check_transaction', { chainId: 31337, to: FRIEND, value: '5' }) // the server has heard of it by then
+      written()
+      await call('check_transaction', { chainId: 31337, to: FRIEND, value: '5' })
+      expect(requests).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('when something fails and the RPC URL has an API key', () => {
+    const API_KEY = 'k3yAbCdEf0123456789', TOKEN = 't0k3n-9f8e7d6c5b4a', PASSWORD = 'open sesame'
+    const SECRET_URL = `https://node.example/v2/${API_KEY}?apikey=${TOKEN}`
+    const token = '0x3333333333333333333333333333333333333333'
+    const payment = { chainId: 31337, to: FRIEND, value: '5' }
+    const tools = {
+      wallet_info: {},
+      check_transaction: payment,
+      send_transaction: payment,
+      sign_typed_data: { domain: { chainId: 31337, verifyingContract: token }, types: { Note: [{ name: 'text', type: 'string' }] }, primaryType: 'Note', message: { text: 'gm' } },
+      sign_message: { message: 'gm' },
+    }
+    const open = { ...policy, assets: [...policy.assets, { id: 'usd', chain: 'eip155:31337', address: token }], messages: { personal: 'allow' as const, typedDataDomains: [{ chain: 'eip155:31337', verifyingContract: token }] } }
+    /** A key that is kept by a service, which is asked for signatures at the same URL, with another copy of viem. */
+    const service = createWalletClient({ transport: http(SECRET_URL) })
+    const asks = (method: string) => (request: unknown) =>
+      service.request({ method, params: [request, PASSWORD] } as any).catch((error) => { throw Object.assign(new Error(error.message), error) })
+    const remote = { ...signer, signTransaction: asks('eth_signTransaction'), signTypedData: asks('eth_signTypedData_v4'), signMessage: asks('personal_sign') } as typeof signer
+
+    /** Answers a request in place of the node. Without an answer, the node gets the request. */
+    type Fault = (request: { id: number; method: string; params: any[] }, body: string) => Response | undefined
+    const answers = (status: number, text: string): Fault => (_r, body) => new Response(text.replace('<request>', body), { status, headers: { 'retry-after': '0' } })
+    const says = (code: number, message: string): Fault => ({ id, params = [] }) => Response.json({ jsonrpc: '2.0', id, error: { code, message: message.replace('<transaction>', params[0]) } })
+    const lost: Fault = () => { throw new TypeError('fetch failed') }
+    afterEach(() => { vi.restoreAllMocks() })
+
+    /** Calls tools, and makes sure that neither the agent nor the audit log gets to see what is only for the owner. */
+    async function use(names: string[], fault: Fault, opts: Partial<McpOptions> = {}, args = {}) {
+      const audit = new MemoryAuditLog()
+      const secrets = ['node.example', API_KEY, TOKEN, PASSWORD, 'Request body', 'params']
+      vi.restoreAllMocks() // of an earlier call
+      const real = globalThis.fetch
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+        const body = String(init?.body), request = JSON.parse(body)
+        if (request.method === 'eth_sendRawTransaction') secrets.push(request.params[0].slice(2))
+        return fault(request, body) ?? real(RPC, init)
+      })
+      const { call } = await connect({ rpc: { 31337: SECRET_URL }, policy: open, simulate: true, audit, ...opts })
+      const results = await Promise.all(names.map((name) => call(name, { ...tools[name as keyof typeof tools], ...args })))
+      const seen = JSON.stringify([results, audit.entries], (_k, v) => (typeof v === 'bigint' ? v.toString() : v))
+      expect(secrets.filter((secret) => seen.includes(secret))).toEqual([])
+      return { results, texts: results.map((r) => r.content[0].text), audit: audit.entries }
+    }
+
+    it.each<[string, Fault, string]>([
+      ['cannot be reached', lost, 'fetch failed'],
+      ['is asked too often', answers(429, 'slow down'), '"slow down" (HTTP 429)'],
+      ['repeats the path', answers(404, `Cannot POST /v2/${API_KEY}?apikey=${TOKEN}`), '"Cannot POST [hidden]" (HTTP 404)'],
+      ['repeats the URL', says(-32603, `upstream ${SECRET_URL} failed`), 'upstream [hidden] failed'],
+    ])('no tool gives away the URL if the node or the signer %s', async (_, fault, reason) => {
+      const { results: [info, check, ...rest], texts, audit } = await use(Object.keys(tools), fault, { signer: remote })
+      expect(info.structuredContent.balances).toEqual({ eth: `unavailable: ${reason}`, usd: `unavailable: ${reason}` })
+      expect(check.structuredContent.findings[0].message).toBe(`simulation failed: ${reason}`)
+      expect(rest.map((r) => r.isError)).toEqual([true, true, true])
+      expect(texts.slice(2)).toEqual([`Nothing was sent: ${reason}`, reason, reason])
+      expect(audit.map((entry) => entry.error)).toEqual([reason, reason])
+    }, 20_000)
+
+    it.each([
+      ['there is no contract', { result: '0x' }, 'returned no data ("0x"). This could be due to any of the following: '],
+      ['the contract refuses', { error: { code: 3, message: 'execution reverted', data: '0xab12cd34' } }, 'reverted with the following signature: 0xab12cd34'],
+    ])('wallet_info says why it has no balance if %s', async (_, answer, why) => {
+      const { results: [info] } = await use(['wallet_info'], ({ id, method }) => (method === 'eth_call' ? Response.json({ jsonrpc: '2.0', id, ...answer }) : undefined))
+      expect(info.structuredContent.balances.usd).toContain(`unavailable: The contract function "balanceOf" ${why}`)
+    })
+
+    it('no tool repeats what the signer was asked', async () => {
+      const { texts } = await use(['send_transaction', 'sign_typed_data', 'sign_message'], (r, body) => (/sign/i.test(r.method) ? answers(400, 'cannot read <request>')(r, body) : undefined), { signer: remote })
+      for (const text of texts) expect(text).toMatch(/"cannot read .*sign.*\[hidden\]" \(HTTP 400\)$/i)
+    })
+
+    it('no tool gives away the URL if the result of a simulation has it', async () => {
+      const error = { code: -32015, message: `cannot read the state from ${SECRET_URL}` }
+      const { texts } = await use(['check_transaction', 'send_transaction'], ({ id, method }) => (method === 'eth_simulateV1' ? Response.json({ jsonrpc: '2.0', id, result: [{ calls: [{ status: '0x0', returnData: '0x', gasUsed: '0x0', logs: [], error }] }] }) : undefined))
+      for (const text of texts) expect(text).toMatch(/\n- simulation reverted: cannot read the state from \[hidden\]$/)
+    })
+
+    it.each<[string, Fault, string | RegExp]>([
+      ['with HTTP 429', answers(429, 'slow down'), '"slow down" (HTTP 429)'],
+      ['with HTTP 403 and no reason', answers(403, ''), 'HTTP request failed. (HTTP 403)'],
+      ['and repeats the request', answers(400, 'cannot read <request>'), /^"cannot read .*eth_sendRawTransaction.*\[hidden\]" \(HTTP 400\)$/],
+      ['because it has no room', says(-32000, 'txpool is full'), 'txpool is full'],
+      ['and repeats the transaction', says(-32003, 'rejected: <transaction>'), 'rejected: [hidden]'],
+      ['because of the balance', says(-32000, 'insufficient funds for gas * price + value'), 'insufficient funds for gas * price + value'],
+    ])('the agent does not get the signed transaction if the node turns it down %s', async (_, fault, reason) => {
+      const { results: [sent], texts: [text] } = await use(['send_transaction'], (r, body) => (r.method === 'eth_sendRawTransaction' ? fault(r, body) : undefined))
+      expect(sent.isError).toBe(true)
+      expect(text).toEqual(typeof reason === 'string' ? reason : expect.stringMatching(reason))
+    })
+
+    it('the agent does not get it either if the result is unknown', async () => {
+      const { results: [sent], texts: [text] } = await use(['send_transaction'], (r, body) => (r.method === 'eth_sendRawTransaction' ? answers(502, `${SECRET_URL} did not answer <request>`)(r, body) : undefined), { waitForReceipt: false })
+      expect(sent.structuredContent.status).toBe('unknown')
+      expect(text).toMatch(/^May have been sent.* Reason: "\[hidden\] did not answer .*\[hidden\]/)
+    })
+
+    it.each<[string, Fault, string]>([
+      ['cannot be reached', lost, 'fetch failed'],
+      ['is asked too often', answers(429, 'slow down'), '"slow down" (HTTP 429)'],
+      ['repeats the path', answers(404, `Cannot POST /v2/${API_KEY}?apikey=${TOKEN}`), '"Cannot POST [hidden]" (HTTP 404)'],
+      ['repeats the URL', says(-32603, `upstream ${SECRET_URL} failed`), 'upstream [hidden] failed'],
+    ])('the agent does not get the URL when it looks up a payment and the node %s', async (_, fault, reason) => {
+      const log = new MemoryAuditLog(), audit = Object.assign(log, { read: async () => log.entries })
+      const { results: [{ structuredContent: { hash } }] } = await use(['send_transaction'], () => undefined, { audit, waitForReceipt: false })
+      vi.restoreAllMocks()
+      const { results: [found], texts: [text] } = await use(['transaction_status'], fault, { audit }, { hash })
+      expect(found.isError).toBeFalsy()
+      expect(found.structuredContent).toMatchObject({ hash, status: 'unknown' })
+      expect(text).toContain(`Reason: ${reason}\n`)
+    }, 20_000)
+
+    it('the agent does not get the URL of an audit log that cannot be read', async () => {
+      const read = async () => { throw new Error('no connection to postgres://me:pa55w0rd@log.example:5432') }
+      const { texts: [text] } = await use(['transaction_status'], () => undefined, { audit: Object.assign(new MemoryAuditLog(), { read }) }, { hash: `0x${'ab'.repeat(32)}` })
+      expect(text).toMatch(/^The audit log could not be read.* Reason: no connection to \[hidden\]$/)
+    })
+
+    it('does not give away the URL of a service that could not be asked for an approval', async () => {
+      const bot = 'https://chat.example/bot123456:AAbCdEf/send'
+      const { texts: [text], audit } = await use(['send_transaction'], () => undefined, { approvals: async () => { throw new Error(`request to ${bot} failed`) } }, { value: parseEther('0.8').toString() })
+      expect(text).toMatch(/^Refused by the wallet policy.*\n- approver failed: request to \[hidden\] failed$/s)
+      expect(audit[0].approval?.note).toBe('approver failed: request to [hidden] failed')
+    })
+
+    it('no tool gives away the URL of a budget store that fails', async () => {
+      const fails = async () => { throw new Error('no connection to redis://:pa55w0rd@store.example:6379') }
+      const { results, texts } = await use(Object.keys(tools), () => undefined, { store: { used: fails, reserve: fails, release: async () => {} } })
+      expect(results.map((r) => r.isError)).toEqual([true, true, true, true, true])
+      const why = 'no connection to [hidden]'
+      expect(texts).toEqual([why, why, `Nothing was sent: ${why}`, why, why])
+    })
+
+    it('does not give away the API key if the signer or the approver asks the same node and reports its answer', async () => {
+      const asksNode = async () => { throw new Error(`cannot check the last payment: limit for ${API_KEY} reached`) }
+      const why = 'cannot check the last payment: limit for [hidden] reached'
+      const { texts, audit } = await use(['send_transaction', 'sign_message'], () => undefined, { signer: { ...signer, signTransaction: asksNode, signMessage: asksNode } as typeof signer })
+      expect(texts).toEqual([`Nothing was sent: ${why}`, why])
+      expect(audit.map((entry) => entry.error)).toEqual([why, why])
+      const { texts: [text] } = await use(['send_transaction'], () => undefined, { approvals: asksNode }, { value: parseEther('0.8').toString() })
+      expect(text).toContain(`\n- approver failed: ${why}`)
+    })
+
+    it('still lets a signer send the person to a page', async () => {
+      const page = { mode: 'url' as const, message: 'Log in to sign', url: 'https://keys.example/login', elicitationId: '1' }
+      const sign = async (error: Error) => {
+        const { call } = await connect({ policy: open, signer: { ...signer, signMessage: async () => { throw error } } as typeof signer })
+        return call('sign_message', tools.sign_message)
+      }
+      await expect(sign(new UrlElicitationRequiredError([page]))).rejects.toMatchObject({ elicitations: [page] })
+      await expect(sign(new McpError(ErrorCode.UrlElicitationRequired, 'log in first', { elicitations: [page] }))).rejects.toMatchObject({ elicitations: [page] })
+      const other: any = await sign(new McpError(ErrorCode.RequestTimeout, `no answer from https://keys.example/${API_KEY}`))
+      expect(other.content[0].text).toBe('MCP error -32001: no answer from [hidden]')
+    })
+
+    it('leaves its own errors as they are', async () => {
+      const { texts: [text] } = await use(['send_transaction'], () => undefined, {}, { chainId: 1 })
+      expect(text).toBe('no RPC configured for chain 1; configured: 31337')
+    })
+  })
+
   it('asks the person through MCP elicitation, and respects the answer', async () => {
     const audit = new MemoryAuditLog()
     const yes = await connect({ audit, elicit: () => ({ action: 'accept', content: { approve: true } }) })
@@ -111,8 +694,63 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     expect(refused.isError).toBe(true)
     expect(refused.content[0].text).toContain('too much today')
 
-    const dismissed = await connect({ elicit: () => ({ action: 'cancel' }) })
-    expect((await dismissed.call('send_transaction', { chainId: 31337, to: FRIEND, value: parseEther('0.8').toString() })).isError).toBe(true)
+    for (const [answer, note] of [[{ action: 'accept', content: { approve: false } }, 'human refused'], [{ action: 'decline' }, 'human declined'], [{ action: 'cancel' }, 'human canceled']] as const) {
+      const { call } = await connect({ elicit: () => answer })
+      const unsigned = await call('send_transaction', { chainId: 31337, to: FRIEND, value: parseEther('0.8').toString() })
+      expect(unsigned.isError).toBe(true)
+      expect(unsigned.content[0].text.split('\n').at(-1)).toBe(`- ${note}`)
+    }
+  })
+
+  describe('native coin that goes along with a call', () => {
+    const TOKEN = '0x3333333333333333333333333333333333333333' as Address
+    const abi = parseAbi(['function transfer(address,uint256)', 'function transferFrom(address,address,uint256)', 'function approve(address,uint256)', 'function increaseAllowance(address,uint256)', 'function setApprovalForAll(address,bool)', 'function pay()'])
+    const [friend, self] = [FRIEND, signer.address].map((a) => a.toLowerCase())
+    const okb = { id: 'okb', chain: 'eip155:196', decimals: 18 } // the native coin of another chain
+    const usd = { id: 'usd', chain: 'eip155:31337', address: TOKEN, decimals: 2 }
+    // A person is asked about everything after the first payment. The reason then says nothing about native coin.
+    const oneWithoutAsking = {
+      ...policy,
+      chains: ['eip155:196', ...policy.chains],
+      assets: [okb, ...policy.assets, usd],
+      recipients: [...policy.recipients, { address: signer.address }], // to pull tokens in
+      contracts: [{ chain: 'eip155:31337', address: TOKEN, functions: ['pay()'], allowValue: true }],
+      rateLimits: [{ seconds: 3600, maxTx: 1 }],
+      onViolation: { overLimit: 'ask' as const },
+    }
+
+    it.each([
+      [`Send 500 usd of token ${TOKEN} to ${friend}`, encodeFunctionData({ abi, functionName: 'transfer', args: [FRIEND, 50_000n] }), `, and send 0.05 eth to ${TOKEN}`],
+      [`Send 500 usd of token ${TOKEN} to ${self} from ${STRANGER}`, encodeFunctionData({ abi, functionName: 'transferFrom', args: [STRANGER, signer.address, 50_000n] }), `, and send 0.05 eth to ${TOKEN}`],
+      [`Let ${friend} spend up to 500 usd of token ${TOKEN} (approve)`, encodeFunctionData({ abi, functionName: 'approve', args: [FRIEND, 50_000n] }), `, and send 0.05 eth to ${TOKEN}`],
+      [`Let ${friend} spend up to 500 usd of token ${TOKEN} (increaseAllowance)`, encodeFunctionData({ abi, functionName: 'increaseAllowance', args: [FRIEND, 50_000n] }), `, and send 0.05 eth to ${TOKEN}`],
+      [`Let ${friend} move every NFT of ${TOKEN}`, encodeFunctionData({ abi, functionName: 'setApprovalForAll', args: [FRIEND, true] }), `, and send 0.05 eth to ${TOKEN}`],
+      [`Stop letting ${friend} move every NFT of ${TOKEN}`, encodeFunctionData({ abi, functionName: 'setApprovalForAll', args: [FRIEND, false] }), `, and send 0.05 eth to ${TOKEN}`],
+      [`Call 0x1b9265b8 on ${TOKEN}`, encodeFunctionData({ abi, functionName: 'pay' }), ' with 0.05 eth'],
+    ])('is shown to the person who approves, and by check_transaction: %s', async (text, data, along) => {
+      const { call, prompts } = await connect({ policy: oneWithoutAsking, elicit: () => ({ action: 'decline' }) })
+      expect((await call('send_transaction', { chainId: 31337, to: FRIEND, value: '1' })).isError).toBeFalsy()
+      const why = '- more than 1 transactions in 3600s'
+      for (const [value, shown] of [['0', text], [parseEther('0.05').toString(), text + along]]) {
+        const request = { chainId: 31337, to: TOKEN, value, data }
+        await call('send_transaction', request)
+        expect(prompts.pop()).toBe(`An agent wants this wallet to sign:\n• ${shown}\n\nThe policy asks for your approval because:\n${why}`)
+        expect((await call('check_transaction', request)).content[0].text).toBe(`Needs human approval: ${shown}\n${why}`)
+      }
+    })
+
+    it('is in the description of a deployment, which the policy never lets anyone approve', () => {
+      const eth = { id: 'eth', chain: 'eip155:31337', decimals: 18, windows: [] }
+      expect(describeIntent({ kind: 'contract-creation', chain: 'eip155:31337', value: parseEther('0.05') }, [eth])).toBe('Deploy a new contract with 0.05 eth')
+      expect(describeIntent({ kind: 'contract-creation', chain: 'eip155:31337', value: 0n }, [eth])).toBe('Deploy a new contract')
+    })
+
+    it('is described in the same way for an intent from the audit log, where amounts are text', () => {
+      const assets = [{ ...okb, windows: [] }, { ...usd, windows: [] }, { id: 'eth', chain: 'eip155:31337', decimals: 18, windows: [] }]
+      const logged = (value: string) => describeIntent(JSON.parse(JSON.stringify({ kind: 'token-transfer', chain: 'eip155:31337', token: TOKEN, to: friend, amount: '50000', value })), assets)
+      expect(logged('0')).toBe(`Send 500 usd of token ${TOKEN} to ${friend}`)
+      expect(logged(parseEther('0.05').toString())).toBe(`Send 500 usd of token ${TOKEN} to ${friend}, and send 0.05 eth to ${TOKEN}`)
+    })
   })
 
   it('denies approval-needing requests when the client cannot ask a person', async () => {

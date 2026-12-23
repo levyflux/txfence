@@ -63,14 +63,14 @@ export function viemSimulator(clients: PublicClient | Record<number, PublicClien
         traceTransfers: true,
         validation: false,
       })
-      const call = block?.calls?.[0] as { status: string; error?: Error; logs?: Log[] } | undefined
+      const call = block?.calls?.[0] as { status: string; error?: Error & { shortMessage?: string }; logs?: Log[] } | undefined
       if (!call) throw new Error('txfence: node returned no simulation result')
       const changes = changesFromLogs(account, call.logs ?? [])
       if (value > 0n && !changes.some((c) => c.token === NATIVE_PLACEHOLDER) && call.status === 'success') {
         // Some nodes ignore traceTransfers. Without the native log we cannot see value moving, so refuse to guess.
         throw new Error('txfence: node did not trace native transfers (traceTransfers unsupported)')
       }
-      return { reverted: call.status !== 'success', revertReason: call.error?.message, changes }
+      return { reverted: call.status !== 'success', revertReason: call.error?.shortMessage ?? call.error?.message, changes }
     },
   }
 }

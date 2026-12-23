@@ -13,7 +13,7 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 - **Never exposed:** raw hash signing and EIP-7702 delegation. The guarded account cannot do either.
 - **MCP server included.** Any MCP agent (Claude, Cursor, your own) gets a guarded wallet with one config entry, and approvals pop up in the client for the person, not the model.
 
-> Status: early (0.1.x). 74 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
+> Status: early (0.1.x). 319 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
 ## Give an MCP agent a guarded wallet
 
@@ -31,17 +31,32 @@ Write a policy (start from [examples/policy.example.json](examples/policy.exampl
 }
 ```
 
-The agent gets five tools:
+The agent gets six tools:
 
 | Tool | What it does |
 | --- | --- |
 | `wallet_info` | Address, balances, what the policy allows, budget left in each window |
 | `check_transaction` | Dry run: would this be signed? Explains why not. Signs nothing |
 | `send_transaction` | Sign and broadcast, if the policy allows it |
+| `transaction_status` | What became of a payment that this wallet signed. Changes nothing |
 | `sign_typed_data` | EIP-712; permits and Permit2 are checked as approvals |
 | `sign_message` | Plain messages, only if the policy allows them |
 
-When the policy says `ask`, the server asks the person through [MCP elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation): a form in the client showing what will be signed and why it needs approval. Clients without elicitation get a refusal, never a silent yes. Refusals come back as tool errors with the reasons and "do not retry this request in another form".
+When the policy says `ask`, the server asks the person through [MCP elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation): a form in the client showing what will be signed and why it needs approval. Clients without elicitation get a refusal, never a silent yes. Refusals come back as tool errors with the reasons and "do not retry this request in another form". When something else fails, the agent gets a short reason in the words of the node. The RPC URL, which often has an API key in it, and signed transactions are taken out of it.
+
+`send_transaction` waits for the result. But once the payment is signed, it answers before clients built on the official TypeScript SDK give up, which is after 60 s by default. If the result is not known by then, or the node does not say whether it took the payment, the answer is not an error: it has the hash, `status: "unknown"` and a warning not to send the payment again. If your client gives up sooner, raise its timeout.
+
+`transaction_status` takes that hash and says what became of the payment. It reads the audit log, so it knows every transaction that this wallet has signed with the same `--state`, also from before a restart, and no others. Payments by signature, such as x402, are not among them: someone else sends those.
+
+| `status` | Was it paid? |
+| --- | --- |
+| `success` | Yes. If the owner raised the fee in another wallet, `hash` is the transaction that went through, and `replaces` is the one that was asked for |
+| `reverted` | No. It failed on chain |
+| `replaced` | No, and it never will be. Another transaction, `replacedBy`, used its nonce |
+| `pending` | Not yet. The node has it, but it is not in a block |
+| `unknown` | Not known. The node does not have it, or cannot tell. It may have been paid, or can still go through |
+
+Only `reverted` and `replaced` mean that the payment can be sent again. But an equal one may have been made, for example because the agent asked twice. So the tool looks for equal ones in the log too, and `equalPayments` has the nearest one before and the nearest one after it that was made or can still go through. The agent should then send this one again only if you want to pay in addition to that. Equal means the same chain, recipient, amount and calldata, so a swap that was repeated with a new deadline is not found. `maybeEqual` marks one that nobody can compare, because txfence 0.1.2 or older signed it and did not log its calldata. If there is a `warning`, it says what the tool could not see.
 
 Budgets and the hash-chained audit log live in `--state`. Check the log any time:
 
@@ -164,7 +179,7 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 | Field | Meaning |
 | --- | --- |
 | `chains` | Chains the account may act on. Everything else is refused. |
-| `assets[]` | Native coin (no `address`) or a token: `perTx` hard cap, `askAbove` approval threshold, `windows[]` rolling totals, `decimals` for readable messages. Tokens not listed cannot be transferred or approved. |
+| `assets[]` | Native coin (no `address`) or a token: `perTx` hard cap, `askAbove` approval threshold, `windows[]` rolling totals, `decimals` for readable messages. Tokens not listed cannot be transferred or approved. To let an operator move NFTs (`setApprovalForAll`), list the NFT contract here, or in `contracts` with that function. |
 | `recipients[]` | Addresses that may receive value or be approved as spenders. Optional `chain`. |
 | `contracts[]` | Contracts that may be called, with the `functions` allowed (signatures or 4-byte selectors) and `allowValue`. |
 | `rateLimits[]` | At most `maxTx` transactions per `seconds`. Signatures that pay (EIP-3009, Permit2 transfers) count too. |
@@ -190,6 +205,14 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 - Wallets that sign over JSON-RPC (`eth_sendTransaction` to a browser wallet) cannot be wrapped this way.
 - Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). Approvals granted *inside* a contract call are not yet detected from simulation.
 - Allowances (`approve`, EIP-2612, Permit2 `PermitSingle` and `PermitBatch`) are capped per approval but do not count against `windows`. Only approve spenders you trust.
+- `approve(x, 0)` takes back a token allowance, but on an NFT contract it lets `x` take NFT 0, and the calldata does not show which of the two it is. It passes if the contract is in `assets`, or if `x` is in `recipients` or `contracts`. So if you list an NFT contract in `assets`, anyone can be approved for its NFT 0. Listing it in `contracts` does not do that.
+- If the MCP client gives up before `send_transaction` answers, the agent does not see the hash of a payment that may be out. It is in the audit log, and `transaction_status` needs it.
+- `transaction_status` says that a payment was not made only if it finds what happened instead: that it failed, or which other transaction used its nonce. A node that does not keep the past cannot always show that, and payments signed by txfence 0.1.2 or older have no nonce in the log. The answer then stays `unknown`, and the owner has to look the wallet up in a block explorer.
+- A payment that the node turned down is in the audit log as signed too. Whoever has seen it can still send it, so for `transaction_status` it stays `unknown` until another transaction has used its nonce.
+- One block is enough for `send_transaction` and `transaction_status` to call a payment made or not made. If the chain drops that block, the answer was wrong.
+- `success` only means that the transaction did not fail. A few tokens refuse a transfer without failing.
+- When you use the library, errors from the node are those of viem, and their `message` has the RPC URL and the request, sometimes with the signed transaction. Do not pass it to a model. The MCP server does not. To hide the URL in findings and in the audit log, give it to `createFence` as `secretUrls`.
+- If two servers use the same key and get the same request at about the same time, both can confirm the one transaction that comes of it.
 - Network fees are not limited. When you use the library, the caller sets the gas fields; the MCP server does not accept them.
 - No price oracle: limits are per asset in base units, not in USD.
 - Off-chain enforcement only, for now. On-chain enforcement (see roadmap) is what protects you if the host itself is compromised.

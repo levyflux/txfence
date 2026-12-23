@@ -1,30 +1,44 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import {
+  BaseError,
   createPublicClient,
   createWalletClient,
   defineChain,
   erc20Abi,
   formatUnits,
   http,
+  HttpRequestError,
   isAddress,
   isHex,
+  keccak256,
+  TransactionReceiptNotFoundError,
+  UnknownNodeError,
+  WaitForTransactionReceiptTimeoutError,
+  withRetry,
   type Address,
   type Chain,
   type Hex,
+  type LocalAccount,
   type PublicClient,
+  type ReplacementReturnType,
   type TypedDataDefinition,
 } from 'viem'
 import * as knownChains from 'viem/chains'
+import { getNodeError } from 'viem/utils'
 import { createFence, findPolicyDenied, type ApprovalRequest, type Approver, type Fence, type GuardOptions } from './guard.js'
 import { viemSimulator } from './simulate.js'
 import { fmt, safeText, type Finding } from './evaluate.js'
+import { reason } from './reason.js'
+import { signedBy, statusOf, timeUp } from './status.js'
+import type { AuditEntry, AuditRecord } from './audit.js'
 import type { Intent } from './decode.js'
 import type { AssetRule } from './policy.js'
 
 type Signer = Parameters<typeof createFence>[0]
 
-export interface McpOptions extends Omit<GuardOptions, 'approver' | 'simulator'> {
+export interface McpOptions extends Omit<GuardOptions, 'approver' | 'simulator' | 'secretUrls'> {
   /** The key or custom signer the fence protects. The agent never gets it. */
   signer: Signer
   /** JSON-RPC endpoint per chain id, used to send transactions, read balances and simulate. */
@@ -38,8 +52,37 @@ export interface McpOptions extends Omit<GuardOptions, 'approver' | 'simulator'>
    * - 'none': everything that needs approval is denied.
    */
   approvals?: 'elicitation' | 'none' | Approver
-  /** Wait for the receipt after sending. Default true. */
+  /** Wait for the receipt after sending, as long as the call can still be answered in time. Default true. */
   waitForReceipt?: boolean
+}
+
+/** Clients built on the official TypeScript SDK give up after this long by default, and then the agent never sees the hash. */
+const CLIENT_GIVES_UP_MS = 60_000
+/** Once a payment is signed, `send_transaction` answers at the latest this long after it was called, with or without a result. If it is signed late, the node gets a little longer. */
+const ANSWER_WITHIN_MS = 55_000
+
+/** Answers by which a node or a gateway turns a transaction down, besides those that viem has a name for. */
+const REFUSED = /underpriced|exceeds block gas limit|oversized data|type not supported|tries to replace pending|txpool is full|rate limit|too many requests/i
+/** Unknown method, invalid parameters, rejected, not supported, over the rate limit. */
+const REFUSED_CODES = [-32601, -32602, -32003, -32004, -32005, -32007, 429]
+const turnsDown = (e: any) =>
+  REFUSED_CODES.includes(e?.code) || REFUSED.test(e?.details) || e?.status === 429 || (e instanceof HttpRequestError && e.status! >= 400 && e.status! < 500 && e.status !== 408)
+
+/**
+ * Whether a signed transaction may be out although sending it failed. Only a clear refusal rules that out: a lost
+ * connection or a failing gateway says nothing about what the node did.
+ */
+async function mayBeOut(error: unknown, hash: Hex, node: PublicClient): Promise<boolean> {
+  if (!(error instanceof BaseError)) return true
+  if (/already known|\bknown transaction|already exists|already imported/i.test(error.details)) return true
+  if (/nonce too low/i.test(error.details)) {
+    // It may be this transaction that used the nonce: a gateway can send it twice, and the second time it is mined already.
+    // Nodes behind one address are not always at the same block, so a missing receipt is looked up again, as often as viem does.
+    const missing = (e: unknown) => e instanceof TransactionReceiptNotFoundError
+    return withRetry(() => node.getTransactionReceipt({ hash }), { delay: ({ count }) => 200 << count, retryCount: 6, shouldRetry: ({ error }) => missing(error) }).then(() => true, (e) => !missing(e))
+  }
+  if (!((getNodeError(error, {}) as unknown) instanceof UnknownNodeError)) return false // viem knows the reason: insufficient funds, fee too low, …
+  return !error.walk(turnsDown)
 }
 
 const json = (value: unknown) => JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v), 2)
@@ -53,19 +96,23 @@ function chainFor(id: number, url: string): Chain {
 /** One line per intent, in words a person can approve or refuse. */
 export function describeIntent(intent: Intent, assets: AssetRule[]): string {
   const asset = (chain: string, token?: string) => assets.find((a) => a.chain === chain && (token ? a.address === token.toLowerCase() : !a.address))
+  /** Native coin that goes along with a call. The contract that is called gets it. */
+  const coin = 'value' in intent && intent.value > 0n ? fmt(asset(intent.chain), intent.value) : ''
+  /** After a sentence that says who gets tokens, `with` would read as if they got the coin too. */
+  const andSend = (contract: Address) => (coin && `, and send ${coin} to ${contract}`)
   switch (intent.kind) {
     case 'native-transfer':
       return `Send ${fmt(asset(intent.chain), intent.amount)} to ${intent.to}`
     case 'token-transfer':
-      return `Send ${fmt(asset(intent.chain, intent.token), intent.amount)} of token ${intent.token} to ${intent.to}${intent.from ? ` from ${intent.from}` : ''}${intent.via ? ' (signed authorization)' : ''}`
+      return `Send ${fmt(asset(intent.chain, intent.token), intent.amount)} of token ${intent.token} to ${intent.to}${intent.from ? ` from ${intent.from}` : ''}${intent.via ? ' (signed authorization)' : ''}${andSend(intent.token)}`
     case 'token-approval':
-      return `Let ${intent.spender} spend up to ${fmt(asset(intent.chain, intent.token), intent.amount)} of token ${intent.token} (${intent.via})${intent.payTo ? `, to pay ${intent.payTo}` : intent.payTo === null ? ', final payee unknown' : ''}`
+      return `Let ${intent.spender} spend up to ${fmt(asset(intent.chain, intent.token), intent.amount)} of token ${intent.token} (${intent.via})${intent.payTo ? `, to pay ${intent.payTo}` : intent.payTo === null ? ', final payee unknown' : ''}${andSend(intent.token)}`
     case 'operator-approval':
-      return `${intent.approved ? 'Let' : 'Stop letting'} ${intent.operator} move every NFT of ${intent.token}`
+      return `${intent.approved ? 'Let' : 'Stop letting'} ${intent.operator} move every NFT of ${intent.token}${andSend(intent.token)}`
     case 'contract-call':
-      return `Call ${intent.selector} on ${intent.to}${intent.value ? ` with ${fmt(asset(intent.chain), intent.value)}` : ''}`
+      return `Call ${intent.selector} on ${intent.to}${coin && ` with ${coin}`}`
     case 'contract-creation':
-      return 'Deploy a new contract'
+      return `Deploy a new contract${coin && ` with ${coin}`}`
     case 'personal-message':
       return `Sign the message: ${safeText(intent.message, 200)}`
     case 'typed-data':
@@ -90,6 +137,12 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
   const server = new McpServer({ name: 'txfence', version: '0.1.2' }, { capabilities: { tools: {} } })
   const publics = new Map<number, PublicClient>()
   const chains = new Map<number, Chain>()
+  /** The transaction of each request that sent one, by the signal of the request. */
+  const sent = new Map<AbortSignal, Hex>()
+  /** Whether the agent gets, or got, an answer that names the transaction. It does not if its client gave up on the request. */
+  const heardOf = (hash: Hex) => [...sent].some(([request, h]) => h === hash && !request.aborted)
+  /** Transactions that were the result of a request whose agent has heard of it. Each one counts for only one request. */
+  const reported = new Set<Hex>()
   for (const [id, url] of Object.entries(options.rpc)) {
     const chain = chainFor(Number(id), url)
     chains.set(chain.id, chain)
@@ -120,23 +173,38 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
     })
     const approved = result.action === 'accept' && result.content?.approve === true
     const note = typeof result.content?.note === 'string' && result.content.note ? result.content.note : undefined
-    return { approved, by: 'mcp-elicitation', note: note ?? (approved ? undefined : `human ${result.action === 'accept' ? 'refused' : result.action + 'ed'}`) }
+    return { approved, by: 'mcp-elicitation', note: note ?? (approved ? undefined : `human ${{ accept: 'refused', decline: 'declined', cancel: 'canceled' }[result.action]}`) }
+  }
+
+  // `transaction_status` looks payments up in the audit log. If that cannot be read back, it knows them until a restart.
+  const signed: AuditRecord[] = []
+  const audit = {
+    gap: options.audit?.read ? undefined : `This server has no audit log that it can read back, so it does not know what was signed before ${new Date().toISOString()} or by another server.`,
+    async append(record: AuditRecord) {
+      const entry = await options.audit?.append(record)
+      if (audit.gap && record.outcome === 'signed') signed.push(record)
+      return entry as AuditEntry // nobody looks at it here
+    },
+    read: async () => (await options.audit?.read?.()) ?? signed,
   }
 
   const approver = options.approvals === 'none' ? undefined : typeof options.approvals === 'function' ? options.approvals : elicit
+  const urls = Object.values(options.rpc)
   const fence = createFence(options.signer, {
     ...options,
+    audit,
     approver,
     simulator: options.simulate ? viemSimulator(Object.fromEntries(publics)) : undefined,
+    secretUrls: urls,
   })
 
   const ok = (text: string, structured?: Record<string, unknown>) => ({
     content: [{ type: 'text' as const, text }],
     ...(structured ? { structuredContent: JSON.parse(json(structured)) } : {}),
   })
-  const refused = (error: unknown) => {
+  const refused = (error: unknown, before = '') => {
     const denied = findPolicyDenied(error)
-    if (!denied) throw error
+    if (!denied) return { isError: true, content: [{ type: 'text' as const, text: before + reason(error, urls) }] }
     return {
       isError: true,
       content: [{ type: 'text' as const, text: `Refused by the wallet policy. Do not retry this request in another form.\n${reasons(denied.findings)}` }],
@@ -148,8 +216,18 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
     if (!chain) throw new Error(`no RPC configured for chain ${chainId}; configured: ${[...chains.keys()].join(', ') || 'none'}`)
     return { chain, publicClient: publics.get(chainId)!, wallet: createWalletClient({ account: fence.account, chain, transport: http(chain.rpcUrls.default.http[0]) }) }
   }
+  /** Every tool is registered here. The SDK would give the agent the full text of an error, with the URL and the request. */
+  const registerTool = ((name: string, config: any, run: (...args: any[]) => any) =>
+    server.registerTool(name, config, async (...args: any[]) => {
+      try {
+        return await run(...args)
+      } catch (error) {
+        if (error instanceof McpError && error.code === ErrorCode.UrlElicitationRequired) throw error // the SDK tells the client which page to open
+        return refused(error)
+      }
+    })) as typeof server.registerTool
 
-  server.registerTool(
+  registerTool(
     'wallet_info',
     {
       title: 'Wallet and policy',
@@ -168,8 +246,8 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
             ? await pc.readContract({ address: asset.address as Address, abi: erc20Abi, functionName: 'balanceOf', args: [fence.account.address] })
             : await pc.getBalance({ address: fence.account.address })
           balances[asset.id] = asset.decimals !== undefined ? formatUnits(raw, asset.decimals) : raw.toString()
-        } catch (e: any) {
-          balances[asset.id] = `unavailable: ${e?.shortMessage ?? e?.message}`
+        } catch (e) {
+          balances[asset.id] = `unavailable: ${reason(e, urls)}`
         }
       }
       const usage = (await fence.usage()).map((u) => {
@@ -190,7 +268,7 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
     },
   )
 
-  server.registerTool(
+  registerTool(
     'check_transaction',
     {
       title: 'Check a transaction',
@@ -205,28 +283,117 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
     },
   )
 
-  server.registerTool(
+  registerTool(
     'send_transaction',
     {
       title: 'Send a transaction',
-      description: 'Sign and broadcast a transaction from this wallet. The policy decides from the calldata itself; requests it does not allow are refused, and some go to a human first.',
+      description: 'Sign and broadcast a transaction from this wallet. The policy decides from the calldata itself; requests it does not allow are refused, and some go to a human first. If the result is unknown, or the call times out, the transaction may still go through: do not send it again unless transaction_status says that it was reverted or replaced.',
       inputSchema: txInput,
       annotations: { destructiveHint: true, openWorldHint: true },
     },
-    async ({ chainId, to, value, data }) => {
+    async ({ chainId, to, value, data }, { signal }) => {
+      const called = Date.now()
+      let deadline = called + ANSWER_WITHIN_MS
+      const left = () => Math.max(1, deadline - Date.now())
+      const { chain, publicClient, wallet } = client(chainId)
+
+      // Taken from the signed bytes, so it is known even if the node never answers.
+      let hash: Hex | undefined
+      let startClock = () => {}
+      let clock: ReturnType<typeof setTimeout> | undefined
+      const timeUp = new Promise<void>((resolve) => { startClock = () => { clock = setTimeout(resolve, left()) } })
+      const account: LocalAccount = {
+        ...fence.account,
+        async signTransaction(tx: any, opts: any) {
+          const signed = await fence.account.signTransaction(tx, { ...opts, signal })
+          if (signal.aborted) throw new Error('the caller stopped waiting, so nothing was sent')
+          hash = keccak256(signed)
+          sent.set(signal, hash)
+          // Signed late, for example because of a slow approval: the node gets half of the time that the client has left. If the
+          // client is still there after the usual limit, it has a longer one, but nobody knows how long that is.
+          const rest = called + CLIENT_GIVES_UP_MS - Date.now()
+          deadline = Math.max(deadline, Date.now() + (rest > 0 ? rest / 2 : CLIENT_GIVES_UP_MS - ANSWER_WITHIN_MS))
+          startClock()
+          return signed
+        },
+      }
+
+      let soFar = 'May have been sent'
+      let problem: any
+      // Not an error: the agent would take it for a failed payment, send it again and pay twice.
+      const unknown = () => {
+        const why = problem ? ` Reason: ${reason(problem, urls)}` : ''
+        return ok(`${soFar}: ${hash}. It can still go through. Look it up with transaction_status, and do not send it again unless that says that it was reverted or replaced.${why}`, { hash, status: 'unknown' })
+      }
+      const send = async () => {
+        try {
+          await wallet.sendTransaction({ account, chain, to: to as Address, value: value ? BigInt(value) : 0n, data: data as Hex | undefined })
+          soFar = 'Sent, but the result is not known yet'
+        } catch (error) {
+          problem = error
+          if (!hash || !(await mayBeOut(error, hash, publicClient))) {
+            sent.delete(signal) // for the agent it was not sent
+            return refused(error, hash ? '' : 'Nothing was sent: ')
+          }
+        }
+        if (options.waitForReceipt === false) return problem ? unknown() : ok(`Sent: ${hash}`, { hash })
+
+        try {
+          let other: ReplacementReturnType | undefined
+          const { status, blockNumber, transactionHash: mined } = await publicClient.waitForTransactionReceipt({ hash: hash!, timeout: left(), onReplaced: (r) => { other = r } })
+          // If another transaction used up the nonce, the receipt is that one's. It counts for this one only if it pays the same
+          // and does not count for another request: the owner sped this one up in another wallet, or the agent asked again
+          // because its client had given up on the first call.
+          const equal = other?.reason === 'repriced'
+          const counts = equal && !heardOf(mined)
+          if ((other && !counts) || reported.has(mined)) {
+            const text = mined === hash // equal requests that get the same nonce and fee are one and the same transaction
+              ? `Not executed a second time: ${hash}. An equal request has the same transaction, which is in block ${blockNumber} and counts only once`
+              : `Not executed: ${hash}. ${equal ? 'An equal transaction for another request' : 'Another transaction from this wallet'} took its place in block ${blockNumber}: ${mined}`
+            return ok(text, { hash, status: 'replaced', blockNumber, replacedBy: mined })
+          }
+          if (!signal.aborted) reported.add(mined) // otherwise nobody hears this answer, and the agent may ask again
+          const note = counts ? `. It took the place of ${hash}: same recipient, amount and data, different fee` : ''
+          return ok(`${status === 'success' ? 'Confirmed' : 'Reverted'} in block ${blockNumber}: ${mined}${note}`, { hash: mined, status, blockNumber, ...(counts && { replaces: hash }) })
+        } catch (error) {
+          if (!(error instanceof WaitForTransactionReceiptTimeoutError)) problem ??= error
+          return unknown()
+        }
+      }
+      return Promise.race([send(), timeUp.then(unknown)]).finally(() => clearTimeout(clock))
+    },
+  )
+
+  registerTool(
+    'transaction_status',
+    {
+      title: 'Look up a sent transaction',
+      description: 'What became of a transaction that this wallet signed: success, reverted, replaced (another transaction took its place), pending, or unknown. Only reverted and replaced mean that it was not paid and never will be. If they come with equalPayments, an equal payment was made or can still go through: send this one again only if you want to pay in addition to that. If they come with a warning, there may be an equal payment that the server does not know. While it is pending or unknown, it may have been paid or can still go through: do not send it again.',
+      inputSchema: { hash: z.string().regex(/^0x[0-9a-fA-F]{64}$/, 'not a transaction hash').describe('The hash that send_transaction gave') },
+      annotations: { readOnlyHint: true },
+    },
+    async ({ hash }) => {
+      const noAnswer = (text: string) => ({ isError: true, content: [{ type: 'text' as const, text }] })
+      const limit = new AbortController()
+      const clock = setTimeout(() => limit.abort(new Error('there was no answer in time')), ANSWER_WITHIN_MS)
+      const read = async () => signedBy(fence.account.address, await audit.read())
       try {
-        const { chain, publicClient, wallet } = client(chainId)
-        const hash = await wallet.sendTransaction({ chain, to: to as Address, value: value ? BigInt(value) : 0n, data: data as Hex | undefined })
-        if (options.waitForReceipt === false) return ok(`Sent: ${hash}`, { hash })
-        const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 120_000 })
-        return ok(`${receipt.status === 'success' ? 'Confirmed' : 'Reverted'} in block ${receipt.blockNumber}: ${hash}`, { hash, status: receipt.status, blockNumber: receipt.blockNumber })
+        const all = await Promise.race([read(), timeUp(limit.signal)])
+        const tx = all.find((t) => t.hash === hash.toLowerCase())
+        if (!tx) return noAnswer(`This wallet has no record of ${hash}. Check the hash. ${audit.gap ? `${audit.gap} ` : ''}This does not mean that it failed.`)
+        const { text, problem, ...result } = await statusOf(tx, all, { read, gap: audit.gap, nodeOf: (chainId) => client(chainId).publicClient, stop: limit.signal })
+        const why = problem ? ` Reason: ${reason(problem, urls)}` : ''
+        const intent = { ...tx.intent, ...(tx.intent.amount !== undefined && { amount: BigInt(tx.intent.amount) }), ...(tx.intent.value !== undefined && { value: BigInt(tx.intent.value) }) } as Intent
+        return ok(`${text}${why}\nSigned ${tx.at}: ${describeIntent(intent, fence.policy.assets)}`, { ...result, nonce: tx.nonce, signedAt: tx.at, intents: [intent] })
       } catch (error) {
-        return refused(error)
+        return noAnswer(`The audit log could not be read, so nothing is known about ${hash}. This does not mean that it failed. Reason: ${reason(error, urls)}`)
+      } finally {
+        clearTimeout(clock)
       }
     },
   )
 
-  server.registerTool(
+  registerTool(
     'sign_typed_data',
     {
       title: 'Sign EIP-712 data',
@@ -240,17 +407,13 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
       annotations: { destructiveHint: true },
     },
     async (td) => {
-      try {
-        const { EIP712Domain: _ignored, ...types } = td.types
-        const signature = await fence.account.signTypedData({ ...td, types } as unknown as TypedDataDefinition)
-        return ok(signature, { signature })
-      } catch (error) {
-        return refused(error)
-      }
+      const { EIP712Domain: _ignored, ...types } = td.types
+      const signature = await fence.account.signTypedData({ ...td, types } as unknown as TypedDataDefinition)
+      return ok(signature, { signature })
     },
   )
 
-  server.registerTool(
+  registerTool(
     'sign_message',
     {
       title: 'Sign a message',
@@ -259,12 +422,8 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
       annotations: { destructiveHint: true },
     },
     async ({ message }) => {
-      try {
-        const signature = await fence.account.signMessage({ message })
-        return ok(signature, { signature })
-      } catch (error) {
-        return refused(error)
-      }
+      const signature = await fence.account.signMessage({ message })
+      return ok(signature, { signature })
     },
   )
 

@@ -1,4 +1,4 @@
-import { decodeFunctionData, parseAbi, toFunctionSelector, type Address, type Hex, type TypedDataDefinition } from 'viem'
+import { concatHex, decodeFunctionData, keccak256, numberToHex, parseAbi, parseTransaction, toFunctionSelector, type Address, type Hex, type TypedDataDefinition } from 'viem'
 
 export type ApprovalVia = 'approve' | 'increaseAllowance' | 'permit' | 'permit2' | 'permit2-transfer'
 
@@ -65,6 +65,19 @@ export function decodeTransaction(tx: TxRequest): Intent {
     if (tokenSelectors.has(selector)) return { kind: 'contract-call', chain, to, selector, value, malformed: true }
   }
   return { kind: 'contract-call', chain, to, selector, value }
+}
+
+/** Two transactions with the same one do the same thing. They can still have different fees. */
+export const callHash = (tx: Pick<TxRequest, 'to' | 'value' | 'data'>): Hex => keccak256(concatHex([tx.to ?? '0x', numberToHex(tx.value ?? 0n, { size: 32 }), tx.data ?? '0x']))
+
+/** What is needed to find out later what became of a transaction. From the signed bytes, because a signer can fill in its own nonce. */
+export function identify(signed: Hex): { nonce?: number; callHash?: Hex } {
+  try {
+    const tx = parseTransaction(signed)
+    return { nonce: tx.nonce, callHash: callHash(tx) }
+  } catch {
+    return {} // a format that viem does not know
+  }
 }
 
 type AnyTypedData = Pick<TypedDataDefinition, 'domain' | 'primaryType' | 'message'> & { types?: unknown }

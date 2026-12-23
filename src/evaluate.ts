@@ -1,4 +1,4 @@
-import { formatUnits, isAddress, type Address } from 'viem'
+import { formatUnits, isAddress, toFunctionSelector, zeroAddress, type Address } from 'viem'
 import type { Intent } from './decode.js'
 import { MAX_UINT160, MAX_UINT256, movesFunds } from './decode.js'
 import type { AssetRule, Policy } from './policy.js'
@@ -36,6 +36,8 @@ export function findAsset(policy: Policy, chain: string, token?: Address): Asset
   const t = token?.toLowerCase()
   return policy.assets.find((a) => a.chain === chain && (t ? a.address === t : a.address === undefined))
 }
+
+const SET_APPROVAL_FOR_ALL = toFunctionSelector('setApprovalForAll(address,bool)')
 
 const isRecipient = (policy: Policy, chain: string, address: Address) =>
   policy.recipients.some((r) => r.address === address && (!r.chain || r.chain === chain))
@@ -140,7 +142,13 @@ export function evaluateIntent(policy: Policy, intent: Intent, account: Address)
       const asset = findAsset(policy, intent.chain, intent.token)
       const unlimited = intent.amount >= MAX_UINT160 || intent.amount === MAX_UINT256
       if (intent.amount === 0n && intent.via === 'approve') {
-        // Revoking is always allowed, but native value sent along is still a payment.
+        // On a token this revokes, which is always fine. On an NFT contract it lets the spender take NFT 0, unless that is the
+        // zero address. Calldata does not show which of the two it is, so at least one side has to be in the policy.
+        const unknownSpender = checkCounterparty(policy, intent.chain, intent.spender, 'spender')
+        if (!asset && unknownSpender.length && intent.spender !== zeroAddress) {
+          findings.push({ code: 'unknown-asset', verdict: policy.onViolation.unknownAsset, message: `token ${intent.token} is not an allowed asset; if it is an NFT contract, this lets the spender take NFT 0` }, ...unknownSpender)
+        }
+        // Native value sent along is still a payment.
         checkTokenCallValue(policy, intent.chain, intent.token, intent.value, findings, spends)
         break
       }
@@ -162,7 +170,13 @@ export function evaluateIntent(policy: Policy, intent: Intent, account: Address)
       break
     }
     case 'operator-approval': {
-      if (intent.approved) findings.push(...checkCounterparty(policy, intent.chain, intent.operator, 'operator'))
+      if (intent.approved) {
+        // The NFT contract has to be listed too: as an asset, or as a contract with this function.
+        if (!findAsset(policy, intent.chain, intent.token) && !findContract(policy, intent.chain, intent.token)?.functions.includes(SET_APPROVAL_FOR_ALL)) {
+          findings.push({ code: 'unknown-asset', verdict: policy.onViolation.unknownAsset, message: `token ${intent.token} is not an allowed asset` })
+        }
+        findings.push(...checkCounterparty(policy, intent.chain, intent.operator, 'operator'))
+      }
       checkTokenCallValue(policy, intent.chain, intent.token, intent.value, findings, spends)
       break
     }

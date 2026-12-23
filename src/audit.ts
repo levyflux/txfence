@@ -32,6 +32,10 @@ export interface AuditRecord {
   outcome: 'signed' | 'denied' | 'error'
   /** keccak256 of the signed transaction or the signature, when signed. */
   result?: string
+  /** Of a signed transaction, read from the signed bytes. Entries of txfence 0.1.2 and older do not have it. */
+  nonce?: number
+  /** Of a signed transaction: a hash of its recipient, value and calldata, so not of its fee. */
+  callHash?: string
   error?: string
   simulation?: { ran: boolean; reverted?: boolean; changes?: { token: string; diff: bigint }[]; error?: string }
 }
@@ -44,6 +48,8 @@ export interface AuditEntry extends AuditRecord {
 
 export interface AuditSink {
   append(record: AuditRecord): Promise<AuditEntry>
+  /** Every record whose `append` is done, also by other servers, with all its fields, oldest first. Amounts can be decimal strings. With it, the MCP server knows payments from before a restart. */
+  read?(): Promise<AuditRecord[]>
 }
 
 /**
@@ -82,6 +88,23 @@ export class FileAuditLog implements AuditSink {
     })
     this.queue = next.catch(() => {})
     return next
+  }
+
+  /** Does not check the hash chain: `verifyAuditLog` does. A last line that is cut off is left out. */
+  async read(): Promise<AuditEntry[]> {
+    const text = await readFile(this.path, 'utf8').catch((error) => {
+      if (error?.code === 'ENOENT') return ''
+      throw error
+    })
+    const lines = text.split('\n')
+    return lines.flatMap((line, i) => {
+      try {
+        return line.trim() ? [JSON.parse(line) as AuditEntry] : []
+      } catch {
+        if (i === lines.length - 1) return []
+        throw new Error(`line ${i + 1} of the audit log is not valid JSON`)
+      }
+    })
   }
 }
 

@@ -233,10 +233,12 @@ function nativeCoin(account: Address, to: Address, value: bigint, logs: Log[], c
 }
 
 /**
- * Whether the node would turn down the call alone too: it did not answer in time, or it does not serve the method. Only then
- * is it not asked again. A transaction must not be able to make the simulation fail where the call alone would not, for
- * example by making the request with the reads too large for the node. Errors are known by name and code, not by class:
- * they can come from another copy of viem.
+ * Whether the node did not answer in time (a timeout, HTTP 408 or 504) or does not serve the method (-32601, -32004), as viem
+ * reports it. Then it is not asked again for the call alone, which it would most likely turn down too. Any other error gets
+ * the call alone, also one that a transaction can cause, as with a request too large for the node: a transaction must not
+ * make the simulation fail by what the reads add to it. Code that stalls only when the reads are there (it gets less gas
+ * then) can make the simulation fail, but it can make the call alone fail as well. Errors are known by name, code and
+ * status, not by class: they can come from another copy of viem.
  */
 function turnsDownAnyCall(error: unknown): boolean {
   for (let e: any = error, depth = 0; e && depth < 10; e = e.cause, depth++) {

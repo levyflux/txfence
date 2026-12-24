@@ -220,6 +220,9 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
       expect(await check(callOnly, '1', value)).toEqual({ verdict: 'deny', codes: ['over-per-tx'] })
       expect(await simulate(callOnly, 0n)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -value }], approvals: [] })
       expect(await check(callOnly, '0.5', 0n)).toEqual({ verdict: 'deny', codes: ['over-per-tx'] })
+      // To the wei: this node logs 1 less than the code sends.
+      const less = tracing((logs) => logs.map((log) => (native(log) ? { ...log, data: toHex(BigInt(log.data) - 1n, { size: 32 }) } : log)))
+      expect(await simulate(less, 0n)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -value }], approvals: [] })
     })
 
     // The log that the code writes then looks like the log of the call itself, but the balance shows all that left.
@@ -412,7 +415,7 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
         expect(both.asked).toEqual([3, 1])
       })
 
-      // The call alone would fare no better: asking again would only make the agent wait longer.
+      // The node would most likely turn down the call alone too: asking again would only make the agent wait longer.
       it.each([
         ['did not answer in time', new TimeoutError({ body: {}, url: 'http://127.0.0.1' })],
         ['did not answer in time, in the words of another copy of viem', Object.assign(new Error('The request took too long to respond.'), { name: 'TimeoutError' })],
@@ -437,6 +440,19 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
           nativeUnverified: 'node turned down the reads of the balance around the call: Payload Too Large (HTTP 413)',
         })
         expect(asked).toEqual([3, 1])
+      })
+
+      // A key that the transport does not know, as in a URL with a password, but that the fence has in secretUrls.
+      it('hides all of a key that the fence knows, also where the node said more than fits', async () => {
+        const key = 'Kq7Zt2Vb9Rm4Ws8Lp3Hd6Jf1.Ng5Yc0Xe2Ua7Ob4Ii9Mx3Sy8.Tz6Gw1Rv5Qa0Pb7Lc2Kd9Je4.Hf3Gg8Fh1Ei6Dj0Ck5Bl2Am7'
+        // The node says the key, then more, and the key again where the text is cut.
+        const said = `quota of project ${key} used up. ${'x '.repeat(157)}${key} tail`
+        const { client } = turnsDown(false, Object.assign(new Error(said), { code: 3 }))
+        const fence = createFence(inner, { policy, simulator: viemSimulator(client), secretUrls: [`https://user:${key}@node.example/v3`] })
+        const { message } = (await fence.check({ chainId: 31337, to: FRIEND, value })).findings.find((f) => f.code === 'simulation-unavailable')!
+        expect(message).toContain('[hidden]')
+        const pieces = [...Array(key.length - 5).keys()].map((i) => key.slice(i, i + 6))
+        expect(pieces.filter((piece) => message.includes(piece))).toEqual([])
       })
 
       // As when the simulation fails, also without secretUrls.

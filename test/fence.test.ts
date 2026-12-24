@@ -321,6 +321,23 @@ describe('simulation', () => {
     expect((await fence.check(call())).simulation?.revertReason).toBe(what === 'reverted' ? 'no answer from [hidden] for project [hidden]' : undefined)
   })
 
+  // For example, the node did not log all native coin that left. The rest of the simulation is still worth checking.
+  it('still checks the rest when the simulation cannot tell all native coin that leaves, and says why on one line', async () => {
+    const unverified = { reverted: false, changes: [{ token: OTHER_TOKEN, diff: -10_000n }], nativeUnverified: 'no answer from https://simulate.example/k3yAbCdEf0123456789\nfor project s3cr3t-pr0j3ct' }
+    const { fence, audit } = setup({ simulator: sim(unverified), secretUrls: ['https://simulate.example/s3cr3t-pr0j3ct'] })
+    const why = 'no answer from [hidden] for project [hidden]'
+    expect((await denied(fence.account.signTransaction(call()))).findings.map((f) => [f.code, f.verdict, f.message])).toEqual([
+      ['simulation-unavailable', 'deny', `simulation cannot tell all native coin that leaves the account: ${why}`],
+      ['simulated-unknown-outflow', 'deny', expect.stringContaining(OTHER_TOKEN)],
+    ])
+    expect(audit.entries[0].simulation).toEqual({ ran: true, reverted: false, changes: [{ token: OTHER_TOKEN, diff: -10_000n }], nativeUnverified: why })
+    expect((await fence.check(call())).simulation?.nativeUnverified).toBe(why)
+    // onUnavailable: allow lets the native coin through, but not the rest.
+    const lenient = { ...basePolicy(), simulation: { onUnavailable: 'allow' as const } }
+    expect(codes(await denied(setup({ simulator: sim(unverified) }, lenient).fence.account.signTransaction(call())))).toEqual(['simulated-unknown-outflow'])
+    expect(await setup({ simulator: sim({ ...unverified, changes: [] }) }, lenient).fence.account.signTransaction(call())).toMatch(/^0x02/)
+  })
+
   it('check() is a dry run that charges nothing', async () => {
     const store = new MemoryBudgetStore()
     const { fence, audit } = setup({ store })
@@ -496,7 +513,8 @@ describe('reading NFTs and ERC-1155 tokens from simulation logs', () => {
   it('lets simulation.onUnavailable decide about such a transfer, and still checks what else leaves', async () => {
     const swap = tx({ to: ROUTER, data: encodeFunctionData({ abi: parseAbi(['function swap(address,uint256)']), functionName: 'swap', args: [USDC, 1n] }) })
     async function check(logs: unknown[], onUnavailable?: 'ask' | 'allow') {
-      const client = { getChainId: async () => CHAIN, request: async () => { throw new Error('not used') }, simulateBlocks: async () => [{ number: 1n, parentHash: zeroHash, calls: [{ status: 'success', data: '0x', logs }] }] }
+      const balance = { status: 'success', data: toHex(1n, { size: 32 }), logs: [] }
+      const client = { getChainId: async () => CHAIN, request: async () => { throw new Error('not used') }, simulateBlocks: async () => [{ number: 1n, parentHash: zeroHash, calls: [balance, { status: 'success', data: '0x', logs }, balance] }] }
       const policy = { ...basePolicy(), ...(onUnavailable && { simulation: { onUnavailable } }) } as PolicyInput
       const { verdict, findings } = await setup({ simulator: viemSimulator(client as any) }, policy).fence.check(swap)
       return { verdict, findings: findings.map((f) => `${f.code} (${f.verdict}): ${f.message}`) }
@@ -590,23 +608,27 @@ describe('reading allowances again, to tell one given from one used up', () => {
   const ok = (data: Hex, logs: unknown[] = []) => ({ status: 'success', data, logs })
   const failed = { status: 'failure', data: '0x', logs: [] }
   /**
-   * A node whose first simulation gives these logs, and whose second answers with `second`: reads before, the transaction,
-   * reads after. Its head is block 1, or in turn `heads`. As geth does, it gives the block after the one it simulates on,
-   * with that one's hash as the parent; with `anvil`, that block itself and a parent hash of 0. With `ignoresPin` it always
-   * simulates on its head, with `fork` it gives another parent hash after the first, with `unnumbered` no block number.
+   * A node whose first simulation gives these logs, between two reads of the balance of the account, and whose second answers
+   * with `second`: reads of the allowances before, the transaction, reads after. Its head is block 1, or in turn `heads`. As
+   * geth does, it gives the block after the one it simulates on, with that one's hash as the parent; with `anvil`, that block
+   * itself and a parent hash of 0. With `ignoresPin` it always simulates on its head, with `fork` it gives another parent hash
+   * after the first, with `unnumbered` no block number, and with `noOverrides` it turns down the reads of the balance.
    */
-  function node(logs: unknown[], second?: (base: bigint) => unknown[], { status = 'success', heads = [] as bigint[], anvil = false, ignoresPin = false, fork = false, unnumbered = false } = {}) {
+  function node(logs: unknown[], second?: (base: bigint) => unknown[], { status = 'success', heads = [] as bigint[], anvil = false, ignoresPin = false, fork = false, unnumbered = false, noOverrides = false } = {}) {
     const asked: { calls: unknown[]; blockNumber?: bigint }[] = []
     const client = {
       request: async () => { throw new Error('not used') },
       getChainId: async () => CHAIN,
-      simulateBlocks: async ({ blocks: [{ calls }], blockNumber }: any) => {
+      simulateBlocks: async ({ blocks: [{ calls, stateOverrides }], blockNumber }: any) => {
         asked.push({ calls, blockNumber })
+        if (stateOverrides && noOverrides) throw new Error('state overrides are not supported')
         const head = heads[asked.length - 1] ?? 1n
         const base: bigint = blockNumber === undefined || ignoresPin ? head : blockNumber
         const parentHash = anvil ? zeroHash : toHex(base + (fork && asked.length > 1 ? 1000n : 0n), { size: 32 })
         const block = unnumbered ? {} : { number: anvil ? base : base + 1n, parentHash }
-        if (calls.length === 1) return [{ ...block, calls: [{ status, data: '0x', logs }] }]
+        const call = { status, data: '0x', logs }
+        if (stateOverrides) return [{ ...block, calls: [ok(word(1n)), call, ok(word(1n))] }]
+        if (calls.length === 1) return [{ ...block, calls: [call] }]
         if (!second) throw new Error('no second simulation expected')
         return [{ ...block, calls: second(base) }]
       },
@@ -664,6 +686,18 @@ describe('reading allowances again, to tell one given from one used up', () => {
       expect((await simulate(simulator)).approvals, why).toEqual(reported)
       expect(asked, why).toHaveLength(simulations)
     }
+  })
+
+  it('reads them also when the node turned down the reads of the balance, on the block where it simulated the call alone', async () => {
+    const logs = [approval(TREASURY, 500n), approval(ROUTER, 900n)]
+    const { simulator, asked } = node(logs, () => [ok(word(0n)), ok(word(1000n)), ok('0x', logs), ok(word(400n)), ok(word(900n))], { noOverrides: true, heads: [1n, 2n, 3n] })
+    expect(await simulate(simulator)).toEqual({
+      reverted: false,
+      changes: [],
+      approvals: [{ kind: 'allowance', token: USDC, spender: TREASURY, amount: 400n }],
+      nativeUnverified: 'node turned down the reads of the balance around the call: state overrides are not supported',
+    })
+    expect(asked.map((a) => [a.calls.length, a.blockNumber])).toEqual([[3, undefined], [1, undefined], [5, 2n]])
   })
 
   it('does not simulate again without an allowance to read, nor after a revert', async () => {
@@ -799,15 +833,21 @@ describe('what a simulation sees the account give', () => {
     expect(unlisted.findings.map((f) => `${f.code}: ${f.message}`)).toEqual([`simulated-unknown-outflow: simulation shows 2 of ${NFT} (id 7, 9) leaving the account, which is not an allowed asset`])
   })
 
-  it('writes the ids and the approvals into the audit log', async () => {
-    const policy = policyWith((p) => { p.assets.push({ id: 'nft', chain: C, address: NFT }) })
-    const { fence, audit } = setup({ simulator: giving([allowance(TREASURY, 5n)], [{ token: NFT, id: 7n, diff: -1n }]) }, policy)
+  it('writes the ids, the approvals and what the simulation cannot tell into the audit log', async () => {
+    const policy = policyWith((p) => {
+      p.assets.push({ id: 'nft', chain: C, address: NFT })
+      p.simulation = { onUnavailable: 'allow' }
+    })
+    const cannotTell = { unreadable: [OTHER_TOKEN], nativeUnverified: 'node did not trace native transfers' }
+    const seen = await giving([allowance(TREASURY, 5n)], [{ token: NFT, id: 7n, diff: -1n }]).simulate({} as any)
+    const { fence, audit } = setup({ simulator: { simulate: async () => ({ ...seen, ...cannotTell }) } }, policy)
     await fence.account.signTransaction(swap())
     expect(audit.entries[0].simulation).toEqual({
       ran: true,
       reverted: false,
       changes: [{ token: NFT, id: 7n, diff: -1n }],
       approvals: [{ kind: 'allowance', token: USDC, spender: TREASURY, amount: 5n }],
+      ...cannotTell,
     })
   })
 })

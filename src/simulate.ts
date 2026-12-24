@@ -1,4 +1,4 @@
-import { decodeAbiParameters, encodeFunctionData, isAddress, parseAbi, toEventSelector, zeroAddress, type Address, type Hex, type Log, type PublicClient } from 'viem'
+import { BaseError, bytesToHex, decodeAbiParameters, encodeFunctionData, isAddress, pad, parseAbi, TimeoutError, toEventSelector, zeroAddress, type Address, type Hex, type Log, type PublicClient } from 'viem'
 import { MAX_UINT160, MAX_UINT256 } from './decode.js'
 import type { AssetChange, SimulatedApproval } from './evaluate.js'
 import { NATIVE_PLACEHOLDER } from './evaluate.js'
@@ -15,6 +15,11 @@ export interface SimulationResult {
    * fewer ids than amounts. Something may leave that `changes` does not show, so `simulation.onUnavailable` decides.
    */
   unreadable?: Address[]
+  /**
+   * Why the simulation cannot tell all native coin that leaves the account, if it cannot. `changes` then has the native coin
+   * that the node logged. The fence decides about the rest with `simulation.onUnavailable`, and still checks `changes`.
+   */
+  nativeUnverified?: string
 }
 
 export interface Simulator {
@@ -166,18 +171,46 @@ export function approvalsFromLogs(account: Address, logs: LogLike[]): SimulatedA
   return [...given.values()]
 }
 
-/** Whether a log is native coin leaving `account`, as nodes log it with `traceTransfers`. */
-function nativeLeaves(account: Address, log: Pick<Log, 'address' | 'topics'>): boolean {
-  const [sig, fromTopic] = log.topics
-  return log.address.toLowerCase() === NATIVE_PLACEHOLDER && sig === TRANSFER && !!fromTopic && topicAddress(fromTopic) === account.toLowerCase()
+/** Whether a log is the native coin of the call itself, `value` from `account` to `to`, as nodes log it with `traceTransfers`. */
+function isCallValue(log: LogLike, account: Address, to: Address, value: bigint): boolean {
+  const [sig, fromTopic, toTopic] = log.topics
+  if (log.address.toLowerCase() !== NATIVE_PLACEHOLDER || sig !== TRANSFER || !fromTopic || !toTopic) return false
+  if (topicAddress(fromTopic) !== account.toLowerCase() || topicAddress(toTopic) !== to.toLowerCase()) return false
+  return !!log.data && log.data !== '0x' && BigInt(log.data.slice(0, 66)) === value
+}
+
+/** Code that returns the balance of the address in its calldata: PUSH1 0, CALLDATALOAD, BALANCE, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN. */
+const BALANCE_OF = '0x6000353160005260206000f3' as Hex
+
+type SimulatedCall = { status: string; data?: Hex; error?: Error & { shortMessage?: string }; logs?: Log[] }
+
+/** The balance that a call to BALANCE_OF returned, if it did. */
+const balanceFrom = (call: SimulatedCall | undefined) => (call?.status === 'success' && /^0x[0-9a-fA-F]{64}$/.test(call.data ?? '') ? BigInt(call.data!) : undefined)
+
+/** Why the native coin that the node logged for a call that went through may not be all that left the account, if it may not. */
+function nativeGap(account: Address, to: Address, value: bigint, logs: Log[], changes: AssetChange[], before?: SimulatedCall, after?: SimulatedCall): string | undefined {
+  // Some nodes ignore traceTransfers. Without the native log we cannot see value moving, so refuse to guess.
+  // Look for the log, not for a change: the change is 0 if a contract sends all the coin back, or the account pays itself.
+  // And look for the log of this coin: with EIP-7702 code, the account can also send coin of its own from inside the call.
+  if (value > 0n && !logs.some((log) => isCallValue(log, account, to, value))) return 'node did not trace native transfers (no log of the native coin of the call)'
+  const [start, end] = [balanceFrom(before), balanceFrom(after)]
+  if (start === undefined || end === undefined) return 'node did not return the balance of the account (stateOverrides unsupported)'
+  // A node may also log only some native transfers, or log some that did not happen, and code of the account can send its
+  // coin in a call without value. So all that left the balance must be in the logs. Coin that comes in unlogged only makes
+  // the account look poorer.
+  const logged = changes.find((c) => c.token === NATIVE_PLACEHOLDER)?.diff ?? 0n
+  if (end - start < logged) return 'node did not trace native transfers (more left the account than it logged)'
 }
 
 /**
  * Simulates with `eth_simulateV1` and `traceTransfers`, then reads the account's net transfers and the approvals it gives.
  * If the account gives an ERC-20 approval, it simulates once more, on the same block, to read allowances (see `raised`).
  * Works on geth ≥ 1.14, reth and anvil. If the node lacks eth_simulateV1, `simulate` throws and the
- * policy's `simulation.onUnavailable` decides (deny by default). It also throws if the call sends native coin
- * and the node does not log it leaving the account, because then the node does not trace native transfers.
+ * policy's `simulation.onUnavailable` decides (deny by default). The result has `nativeUnverified` if the logs may not
+ * show all native coin that left the account: if the call sends native coin and the node does not log that coin going
+ * from the account to `to`, or if more native coin leaves the balance of the account than the node logs. For that, the
+ * simulation reads the balance before and after the call, with code that it puts at a random address (`stateOverrides`).
+ * If the node turns down those reads, the call is simulated alone, as without them, and the result has `nativeUnverified`.
  */
 export function viemSimulator(clients: PublicClient | Record<number, PublicClient>): Simulator {
   const pick = (chainId: number): PublicClient => {
@@ -192,24 +225,46 @@ export function viemSimulator(clients: PublicClient | Record<number, PublicClien
       const actual = await client.getChainId()
       if (actual !== chainId) throw new Error(`txfence: simulation client is on chain ${actual}, transaction is for ${chainId}`)
       const tx = { account, to, value, data }
-      const [block] = await client.simulateBlocks({ blocks: [{ calls: [tx] }], traceTransfers: true, validation: false })
-      const call = block?.calls?.[0] as SimulatedCall | undefined
+      // The code that reads the balance exists only in this simulation, at an address that nobody can know beforehand.
+      const reader = bytesToHex(crypto.getRandomValues(new Uint8Array(20)))
+      const read = { to: reader, data: pad(account) }
+      let block: SimulatedBlock | undefined
+      let turnedDown: string | undefined
+      try {
+        ;[block] = await client.simulateBlocks({
+          blocks: [{ stateOverrides: [{ address: reader, code: BALANCE_OF }], calls: [read, tx, read] }],
+          traceTransfers: true,
+          validation: false,
+        })
+      } catch (error: any) {
+        // A node that does not answer in time would not answer for the call alone either.
+        if (error instanceof BaseError && error.walk((e) => e instanceof TimeoutError)) throw error
+        // For example, the call used all the gas and left none for the read after it, or the node does not take state
+        // overrides. The call alone, as nodes simulated it before, still shows the rest of what leaves the account.
+        ;[block] = await client.simulateBlocks({ blocks: [{ calls: [tx] }], traceTransfers: true, validation: false })
+        turnedDown = `node turned down the reads of the balance around the call: ${error?.shortMessage ?? error?.message ?? error}`
+      }
+      const calls = (block?.calls ?? []) as SimulatedCall[]
+      const [before, call, after] = turnedDown ? [undefined, calls[0]] : calls
       if (!call) throw new Error('txfence: node returned no simulation result')
       const logs = call.logs ?? []
       const { changes, unreadable } = transfersOf(account, logs)
-      // Some nodes ignore traceTransfers. Without the native log we cannot see value moving, so refuse to guess.
-      // Look for the log, not for a change: the change is 0 if a contract sends all the coin back, or the account pays itself.
-      if (value > 0n && call.status === 'success' && !logs.some((log) => nativeLeaves(account, log))) {
-        throw new Error('txfence: node did not trace native transfers (traceTransfers unsupported)')
-      }
+      // A call that did not go through moves no coin and gives no approval.
       const reverted = call.status !== 'success'
+      const nativeUnverified = reverted ? undefined : (turnedDown ?? nativeGap(account, to, value, logs, changes, before, after))
       const approvals = reverted ? [] : await raised(client, tx, block, logs, approvalsFromLogs(account, logs))
-      return { reverted, revertReason: call.error?.shortMessage ?? call.error?.message, changes, approvals, ...(unreadable.length ? { unreadable } : {}) }
+      return {
+        reverted,
+        revertReason: call.error?.shortMessage ?? call.error?.message,
+        changes,
+        approvals,
+        ...(unreadable.length ? { unreadable } : {}),
+        ...(nativeUnverified && { nativeUnverified }),
+      }
     },
   }
 }
 
-type SimulatedCall = { status: string; data?: Hex; error?: Error & { shortMessage?: string }; logs?: Log[] }
 type SimulatedBlock = { number?: bigint | null; parentHash?: Hex; calls?: unknown[] }
 /** The block that a simulation ran on, as far as its result tells. Anvil gives a parent hash of 0, so the number counts too. */
 const blockOf = (block?: SimulatedBlock) => (block?.number == null ? undefined : `${block.number}:${block.parentHash}`)

@@ -153,6 +153,7 @@ function outflows(req: ApprovalRequest, policy: Fence['policy']): string[] {
   const given = (simulation.approvals ?? []).map((a) => `• ${describeApproval(a, findAsset(policy, chain, a.token.toLowerCase() as Address))}`)
   return [
     ...(leaving.length ? ['In a simulation, this leaves the wallet:', ...leaving] : ['In a simulation, nothing leaves the wallet but the network fee.']),
+    ...(simulation.nativeUnverified ? ['The simulation may not show all native coin that leaves the wallet.'] : []),
     ...(given.length ? ['In a simulation, this lets others take from the wallet later:', ...given] : []),
     UNSEEN,
   ]

@@ -38,8 +38,8 @@ export interface AuditRecord {
   /** Of a signed transaction: a hash of its recipient, value and calldata, so not of its fee. */
   callHash?: string
   error?: string
-  /** Balance changes (`id` for an NFT or ERC-1155 token) and approvals that the simulation saw, and tokens it could not read leaving. */
-  simulation?: { ran: boolean; reverted?: boolean; changes?: { token: string; id?: bigint; diff: bigint }[]; approvals?: SimulatedApproval[]; unreadable?: string[]; error?: string }
+  /** Balance changes (`id` for an NFT or ERC-1155 token) and approvals that the simulation saw, tokens it could not read leaving, and why it may not show all native coin that left. */
+  simulation?: { ran: boolean; reverted?: boolean; changes?: { token: string; id?: bigint; diff: bigint }[]; approvals?: SimulatedApproval[]; unreadable?: string[]; nativeUnverified?: string; error?: string }
 }
 
 export interface AuditEntry extends AuditRecord {

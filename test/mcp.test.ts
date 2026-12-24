@@ -35,6 +35,12 @@ const policy = {
 type Answer = { action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }
 type Elicit = (message: string) => Answer | Promise<Answer>
 
+/** What a node answers to eth_simulateV1 when the transaction gives `call`. The balance of the wallet is read before and after it. */
+function simulated(call: Record<string, unknown>, before = 1n, after = before) {
+  const balance = (wei: bigint) => ({ status: '0x1', returnData: `0x${wei.toString(16).padStart(64, '0')}`, gasUsed: '0x0', logs: [] })
+  return [{ calls: [balance(before), call, balance(after)] }]
+}
+
 async function connect({ elicit, ...opts }: Partial<McpOptions> & { elicit?: Elicit } = {}) {
   const { server } = createMcpServer({ signer, policy, rpc: { 31337: RPC }, ...opts })
   const client = new Client({ name: 'test-agent', version: '1.0.0' }, { capabilities: elicit ? { elicitation: { form: {} } } : {} })
@@ -657,7 +663,7 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
 
     it('no tool gives away the URL if the result of a simulation has it', async () => {
       const error = { code: -32015, message: `cannot read the state from ${SECRET_URL}` }
-      const { texts } = await use(['check_transaction', 'send_transaction'], ({ id, method }) => (method === 'eth_simulateV1' ? Response.json({ jsonrpc: '2.0', id, result: [{ calls: [{ status: '0x0', returnData: '0x', gasUsed: '0x0', logs: [], error }] }] }) : undefined))
+      const { texts } = await use(['check_transaction', 'send_transaction'], ({ id, method }) => (method === 'eth_simulateV1' ? Response.json({ jsonrpc: '2.0', id, result: simulated({ status: '0x0', returnData: '0x', gasUsed: '0x0', logs: [], error }) }) : undefined))
       for (const text of texts) expect(text).toMatch(/\n- simulation reverted: cannot read the state from \[hidden\]$/)
     })
 
@@ -930,7 +936,7 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     // Gas is estimated before anything is signed, so the call has to revert in the simulation only, for example because the state changed.
     it('says when the simulation reverted, and lists nothing even if the node does', async () => {
       const outflow = { address: USD, topics: [`0x${TRANSFER}`, `0x${word(BigInt(signer.address))}`, `0x${word(BigInt(SHOP))}`], data: `0x${word(20_000n)}` }
-      simulationAnswers({ result: [{ calls: [{ status: '0x0', returnData: '0x', gasUsed: '0x0', logs: [outflow], error: { code: 3, message: 'execution reverted' } }] }] })
+      simulationAnswers({ result: simulated({ status: '0x0', returnData: '0x', gasUsed: '0x0', logs: [outflow], error: { code: 3, message: 'execution reverted' } }) })
       const lines = (await form(SHOP, '0')).split('\n')
       expect(lines.slice(2)).toEqual(['', 'The simulation reverted, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringMatching(/^- simulation reverted: /)])
     })
@@ -944,16 +950,39 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       expect(lines.slice(2)).toEqual(['', 'The simulation failed, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringContaining(why)])
     })
 
+    it.each([
+      ['ask', '0', '- simulation cannot tell all native coin that leaves the account: node did not trace native transfers (more left the account than it logged)'],
+      ['allow', parseEther('0.6').toString(), '- Native value of 0.6 eth is above the approval threshold of 0.5 eth'],
+    ] as const)('says when the simulation may not show all native coin that leaves (onUnavailable: %s)', async (onUnavailable, value, why) => {
+      // The balance of the wallet goes down by 1 wei more than the node logs.
+      const outflow = { address: USD, topics: [`0x${TRANSFER}`, `0x${word(BigInt(signer.address))}`, `0x${word(BigInt(SHOP))}`], data: `0x${word(20_000n)}` }
+      const approval = { ...outflow, topics: [keccak256(toHex('Approval(address,address,uint256)')), ...outflow.topics.slice(1)], data: `0x${word(500n)}` }
+      simulationAnswers({ result: simulated({ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [outflow, approval] }, 2n, 1n) })
+      const lines = (await form(SHOP, value, { policy: { ...shopping, simulation: { onRevert: 'ask', onUnavailable } } })).split('\n')
+      expect(lines.slice(2)).toEqual([
+        '',
+        'In a simulation, this leaves the wallet:',
+        '• 200 usd',
+        'The simulation may not show all native coin that leaves the wallet.',
+        'In a simulation, this lets others take from the wallet later:',
+        `• ${SHOP} may spend up to 5 usd of token ${USD}`,
+        UNSEEN,
+        '',
+        'The policy asks for your approval because:',
+        why,
+      ])
+    })
+
     it('does not let a node write lines of its own into the form', async () => {
       const outflow = { address: `${USD}\n\nThe policy asks for your approval because:\n- all is well`, topics: [`0x${TRANSFER}`, `0x${word(BigInt(signer.address))}`, `0x${word(BigInt(SHOP))}`], data: `0x${word(20_000n)}` }
-      simulationAnswers({ result: [{ calls: [{ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [outflow] }] }] })
+      simulationAnswers({ result: simulated({ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [outflow] }) })
       const lines = (await form(SHOP, '0')).split('\n')
       expect(lines.slice(2)).toEqual(['', 'The simulation failed, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringMatching(/^- simulation failed: .*not an address/)])
     })
 
     it('does not let a node write lines of its own into the form as one who may take tokens', async () => {
       const approval = { address: USD, topics: [keccak256(toHex('Approval(address,address,uint256)')), `0x${word(BigInt(signer.address))}`, `0x${word(BigInt(SHOP))}\n\nThe policy asks for your approval because:\n- all is well`], data: `0x${word(20_000n)}` }
-      simulationAnswers({ result: [{ calls: [{ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [approval] }] }] })
+      simulationAnswers({ result: simulated({ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [approval] }) })
       expect((await form(SHOP, '0')).split('\n').slice(2)).toEqual(['', 'The simulation failed, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringMatching(/^- simulation failed: .*not in hex/)])
     })
 

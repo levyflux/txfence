@@ -13,7 +13,7 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 - **Never exposed:** raw hash signing and EIP-7702 delegation. The guarded account cannot do either.
 - **MCP server included.** Any MCP agent (Claude, Cursor, your own) gets a guarded wallet with one config entry, and approvals pop up in the client for the person, not the model.
 
-> Status: early (0.1.x). 381 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
+> Status: early (0.1.x). 397 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
 ## Give an MCP agent a guarded wallet
 
@@ -203,7 +203,8 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 
 - txfence can only stop what goes through it. If the agent process can read the raw key, it can bypass the fence. Keep the key in a separate process, KMS or HSM.
 - Wallets that sign over JSON-RPC (`eth_sendTransaction` to a browser wallet) cannot be wrapped this way.
-- Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). It reads standard token events: transfers and approvals of ERC-20, ERC-721 and ERC-1155 tokens, and Permit2 allowances. It does not see a token that leaves without such an event, like a wrapped coin when it is unwrapped, nor other rights that a transaction may give, such as owning a contract that holds tokens. The approval form says so. An ERC-1155 transfer out of the wallet that it cannot read is decided by `simulation.onUnavailable`, and the rest is still checked.
+- Simulation reads standard token events: transfers and approvals of ERC-20, ERC-721 and ERC-1155 tokens, and Permit2 allowances. It does not see a token that leaves without such an event, like a wrapped coin when it is unwrapped, nor other rights that a transaction may give, such as owning a contract that holds tokens. The approval form says so. An ERC-1155 transfer out of the wallet that it cannot read is decided by `simulation.onUnavailable`, and the rest is still checked.
+- Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). It also needs state overrides, to read the balance of the wallet before and after the call. If the node does not take them, logs less native coin leaving than the balance shows, or turns down the reads (as when the call uses all the gas), the policy decides about the native coin as if the simulation had failed, and still checks the rest.
 - Many tokens report an approval also when `transferFrom` uses an allowance up. To tell the two apart, `viemSimulator` simulates the transaction once more between reads of each allowance, which is one more request to the node. The second runs on the block of the first. If the node runs it on another block, or does not say which, every allowance counts as given. So does an allowance it cannot read.
 - Allowances (`approve`, EIP-2612, Permit2 `PermitSingle` and `PermitBatch`) are capped per approval but do not count against `windows`. Only approve spenders you trust.
 - `approve(x, 0)` takes back a token allowance, but on an NFT contract it lets `x` take NFT 0, and the calldata does not show which of the two it is. It passes if the contract is in `assets`, or if `x` is in `recipients` or `contracts`. So if you list an NFT contract in `assets`, anyone can be approved for its NFT 0, unless the transaction is simulated: then the approval of NFT 0 shows, and `x` is checked. Listing the contract in `contracts` does not do that.

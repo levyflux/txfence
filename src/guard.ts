@@ -185,19 +185,23 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
       try {
         simulation = await options.simulator.simulate({ account: address, chainId: Number(tx.chainId), to: tx.to, value: tx.value ?? 0n, data: tx.data })
         if (simulation.revertReason) simulation = { ...simulation, revertReason: redact(simulation.revertReason, options.secretUrls) }
+        if (simulation.nativeUnverified) simulation = { ...simulation, nativeUnverified: redact(simulation.nativeUnverified, options.secretUrls) }
         if (simulation.reverted && policy.simulation.onRevert !== 'allow') {
           findings.push({ code: 'simulation-reverted', verdict: policy.simulation.onRevert, message: `simulation reverted${simulation.revertReason ? `: ${simulation.revertReason}` : ''}` })
+        }
+        // What the simulation cannot tell is decided as if it had failed, but the rest is still checked.
+        if (policy.simulation.onUnavailable !== 'allow') {
+          if (simulation.nativeUnverified) {
+            findings.push({ code: 'simulation-unavailable', verdict: policy.simulation.onUnavailable, message: `simulation cannot tell all native coin that leaves the account: ${simulation.nativeUnverified}` })
+          }
+          for (const token of simulation.unreadable ?? []) {
+            findings.push({ code: 'simulation-unreadable', verdict: policy.simulation.onUnavailable, message: `simulation cannot read the tokens that ${token} logs leaving the account` })
+          }
         }
         const effects = evaluateEffects(policy, `eip155:${tx.chainId}`, simulation.changes, spends)
         findings.push(...effects.findings)
         spends = effects.spends
         if (simulation.approvals) findings.push(...evaluateApprovals(policy, `eip155:${tx.chainId}`, simulation.approvals, intents))
-        // What the simulation cannot read is decided as if it had failed, but the rest is still checked.
-        if (policy.simulation.onUnavailable !== 'allow') {
-          for (const token of simulation.unreadable ?? []) {
-            findings.push({ code: 'simulation-unreadable', verdict: policy.simulation.onUnavailable, message: `simulation cannot read the tokens that ${token} logs leaving the account` })
-          }
-        }
       } catch (error: any) {
         if (policy.simulation.onUnavailable !== 'allow') {
           findings.push({ code: 'simulation-unavailable', verdict: policy.simulation.onUnavailable, message: `simulation failed: ${reason(error, options.secretUrls)}` })
@@ -242,6 +246,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
           changes: simulation.changes.map((c) => ({ token: c.token, ...(c.id !== undefined && { id: c.id }), diff: c.diff })),
           ...(simulation.approvals && { approvals: simulation.approvals }),
           ...(simulation.unreadable && { unreadable: simulation.unreadable }),
+          ...(simulation.nativeUnverified && { nativeUnverified: simulation.nativeUnverified }),
         }
       : undefined
     let approval: ApprovalResponse | undefined

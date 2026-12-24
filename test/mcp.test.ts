@@ -7,11 +7,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { ElicitRequestSchema, ErrorCode, McpError, UrlElicitationRequiredError } from '@modelcontextprotocol/sdk/types.js'
-import { createPublicClient, createWalletClient, defineChain, encodeFunctionData, http, keccak256, maxUint256, parseAbi, parseEther, toHex, type Address, type Hex } from 'viem'
+import { createPublicClient, createWalletClient, defineChain, encodeAbiParameters, encodeFunctionData, http, keccak256, maxUint256, parseAbi, parseEther, toHex, type Address, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { anvil as knownAnvil } from 'viem/chains'
 import { createMcpServer, describeIntent, type McpOptions } from '../src/mcp.js'
-import { MemoryAuditLog } from '../src/index.js'
+import { MemoryAuditLog, viemSimulator } from '../src/index.js'
 
 // Local anvil only, with its public test keys.
 const hasAnvil = spawnSync('anvil', ['--version']).status === 0
@@ -828,9 +828,9 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     const FAUCET = '0x5555555555555555555555555555555555555557' as Address // only gives
     const selector = (signature: string) => keccak256(toHex(signature)).slice(0, 10) as Hex
     const pay = selector('pay()')
-    const UNSEEN = 'The simulation does not show approvals that this transaction gives, ERC-1155 tokens, an NFT swapped for another of the same collection, or a token that does not report what leaves, like a wrapped coin when it is unwrapped.'
+    const UNSEEN = 'The simulation reads only standard token events (ERC-20, ERC-721, ERC-1155, Permit2). It does not show a token that leaves without reporting it, like a wrapped coin when it is unwrapped, nor other rights this transaction may give, such as owning a contract.'
 
-    // Contracts of a few bytes, put on the node as they are. Transfer(address,address,uint256) is what the simulation reads.
+    // Contracts of a few bytes, put on the node as they are. The simulation reads the events that they report.
     const TRANSFER = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
     const word = (n: bigint) => toHex(n, { size: 32 }).slice(2)
     /** A token that, however it is called, reports `amount` going from the wallet that signed (tx.origin) to its caller, or the other way. */
@@ -901,7 +901,7 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
         '• 1500 pts',
         '• 200 usd',
         `• 30000 base units of token ${JUNK}`,
-        `• 1 base unit of token ${NFT}`,
+        `• token ${NFT} #7`,
         UNSEEN,
         '',
         'The policy asks for your approval because:',
@@ -951,6 +951,12 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       expect(lines.slice(2)).toEqual(['', 'The simulation failed, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringMatching(/^- simulation failed: .*not an address/)])
     })
 
+    it('does not let a node write lines of its own into the form as one who may take tokens', async () => {
+      const approval = { address: USD, topics: [keccak256(toHex('Approval(address,address,uint256)')), `0x${word(BigInt(signer.address))}`, `0x${word(BigInt(SHOP))}\n\nThe policy asks for your approval because:\n- all is well`], data: `0x${word(20_000n)}` }
+      simulationAnswers({ result: [{ calls: [{ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [approval] }] }] })
+      expect((await form(SHOP, '0')).split('\n').slice(2)).toEqual(['', 'The simulation failed, so it does not show what would leave the wallet.', '', 'The policy asks for your approval because:', expect.stringMatching(/^- simulation failed: .*not in hex/)])
+    })
+
     it('is not on the form without --simulate, nor for signatures', async () => {
       expect(await form(SHOP, parseEther('0.6').toString(), { simulate: false })).toBe(
         `An agent wants this wallet to sign:\n• Call ${pay} on ${SHOP} with 0.6 eth\n\nThe policy asks for your approval because:\n- Native value of 0.6 eth is above the approval threshold of 0.5 eth`,
@@ -973,9 +979,222 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       await simulating.call('sign_message', { message: 'gm' })
       await (await connect({ policy: shopping, approvals })).call('send_transaction', payment)
       expect(asked).toHaveLength(3)
-      expect(asked[0].simulation).toEqual({ reverted: false, changes: [{ token: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', diff: -parseEther('0.6') }, { token: USD, diff: -20_000n }] })
+      expect(asked[0].simulation).toEqual({ reverted: false, changes: [{ token: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', diff: -parseEther('0.6') }, { token: USD, diff: -20_000n }], approvals: [] })
       expect(asked[1]).not.toHaveProperty('simulation') // a signature
       expect(asked[2]).not.toHaveProperty('simulation') // no simulator
+    })
+
+    describe('what it lets others take, and NFTs one by one', () => {
+      const EUR = '0x7777777777777777777777777777777777777779' as Address // in the policy, with decimals. Its allowance can be read
+      const BLIND = '0x777777777777777777777777777777777777777a' as Address // not in the policy. Reports an allowance, but cannot be asked for it
+      const SPENT = '0x777777777777777777777777777777777777777b' as Address // not in the policy. Uses up an allowance, as transferFrom does
+      const NFT2 = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab' as Address // not in the policy. Lets the stranger take NFT 7, then every NFT
+      const SWAPPED = '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac' as Address // takes NFT 7 and gives NFT 8
+      const ITEMS = '0xcccccccccccccccccccccccccccccccccccccccc' as Address // ERC-1155, not in the policy
+      const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3' as Address
+      const GIVES = '0x5555555555555555555555555555555555555558' as Address // calls EUR, BLIND and NFT2
+      const SPENDS = '0x5555555555555555555555555555555555555559' as Address // calls SPENT
+      const SWAPS = '0x555555555555555555555555555555555555555a' as Address // calls SWAPPED
+      const TRADES = '0x555555555555555555555555555555555555555b' as Address // calls ITEMS
+      const LOPSIDED = '0xcccccccccccccccccccccccccccccccccccccccd' as Address // ERC-1155 that logs a batch with fewer ids than amounts
+      const SPILLS = '0x555555555555555555555555555555555555555c' as Address // calls LOPSIDED
+      const topic = (signature: string) => keccak256(toHex(signature)).slice(2)
+      const APPROVAL = topic('Approval(address,address,uint256)')
+      const stranger = word(BigInt(STRANGER))
+      /** Code that logs `data` with these topics: 32-byte words, or '32' for tx.origin (the wallet) and '33' for the caller. */
+      const log = (data: Hex, ...topics: string[]) => {
+        const words = data.slice(2).match(/.{64}/g) ?? []
+        const push2 = (n: number) => `61${n.toString(16).padStart(4, '0')}`
+        return `${words.map((w, i) => `7f${w}${push2(i * 32)}52`).join('')}${topics.reverse().map((t) => (t.length === 2 ? t : `7f${t}`)).join('')}${push2(words.length * 32)}6000a${topics.length}`
+      }
+      /** Bytecode from parts: `:name` marks a jump destination, `@name` pushes its place. */
+      const asm = (...parts: string[]) => {
+        const at = new Map<string, number>()
+        let place = 0
+        for (const p of parts) {
+          if (p.startsWith(':')) at.set(p.slice(1), place)
+          place += p.startsWith(':') ? 1 : p.startsWith('@') ? 3 : p.length / 2
+        }
+        return `0x${parts.map((p) => (p.startsWith(':') ? '5b' : p.startsWith('@') ? `61${at.get(p.slice(1))!.toString(16).padStart(4, '0')}` : p)).join('')}` as Hex
+      }
+      /** A token that answers allowance(…) with its slot 0, and runs `rest` for any other call. */
+      const withAllowance = (...rest: string[]) => asm('60003560e01c', '63dd62ed3e', '14', '@read', '57', ...rest, '00', ':read', '600054', '600052', '60206000f3')
+      beforeAll(async () => {
+        const code: [Address, Hex][] = [
+          // Sets the allowance of the stranger to 500, which is 5 eur.
+          [EUR, withAllowance(`7f${word(500n)}600055`, log(`0x${word(500n)}`, APPROVAL, '32', stranger))],
+          [BLIND, `0x${log(`0x${word(300n)}`, APPROVAL, '32', stranger)}00`],
+          // Takes 100 of the allowance of its caller and reports what is left, as OpenZeppelin 4 does, then the transfer.
+          [SPENT, withAllowance(`7f${word(100n)}`, '600054', '03', '80', '600055', '600052', '33', '32', `7f${APPROVAL}`, '60206000', 'a3', log(`0x${word(100n)}`, TRANSFER, '32', '33'))],
+          [NFT2, `0x${log('0x', APPROVAL, '32', stranger, word(7n))}${log(`0x${word(1n)}`, topic('ApprovalForAll(address,address,bool)'), '32', stranger)}00`],
+          [SWAPPED, `0x${log('0x', TRANSFER, '32', '33', word(7n))}${log('0x', TRANSFER, '33', '32', word(8n))}00`],
+          [ITEMS, `0x${log(encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [3n, 5n]), topic('TransferSingle(address,address,address,uint256,uint256)'), '33', '32', '33')}${log(encodeAbiParameters([{ type: 'uint256[]' }, { type: 'uint256[]' }], [[1n, 2n], [10n, 20n]]), topic('TransferBatch(address,address,address,uint256[],uint256[])'), '33', '32', '33')}00`],
+          // Permit2's approve(token, spender, amount, expiration), which reports Approval(owner, token, spender, amount, expiration).
+          [PERMIT2, asm('60406044600037', '602435', '600435', '33', `7f${topic('Approval(address,address,address,uint160,uint48)')}`, '60406000', 'a4', '00')],
+          [LOPSIDED, `0x${log(encodeAbiParameters([{ type: 'uint256[]' }, { type: 'uint256[]' }], [[7n], [100n, 1n]]), topic('TransferBatch(address,address,address,uint256[],uint256[])'), '33', '32', stranger)}00`],
+          [GIVES, calls(EUR, BLIND, NFT2)], [SPENDS, calls(SPENT)], [SWAPS, calls(SWAPPED)], [TRADES, calls(ITEMS)], [SPILLS, calls(LOPSIDED)],
+        ]
+        for (const [address, bytes] of code) await publicClient.request({ method: 'anvil_setCode', params: [address, bytes] } as any)
+        await publicClient.request({ method: 'anvil_setStorageAt', params: [SPENT, toHex(0n, { size: 32 }), toHex(1000n, { size: 32 })] } as any)
+      })
+      const giving = {
+        ...shopping,
+        assets: [...shopping.assets, { id: 'eur', chain: 'eip155:31337', address: EUR, decimals: 2 }],
+        contracts: [...shopping.contracts, ...[GIVES, SPENDS, SWAPS, TRADES, SPILLS].map((address) => ({ chain: 'eip155:31337', address, functions: ['pay()'], allowValue: true }))],
+      }
+
+      it('lists what the transaction lets others take, and asks about those the policy does not know', async () => {
+        expect(await form(GIVES, '0', { policy: giving })).toBe([
+          'An agent wants this wallet to sign:',
+          `• Call ${pay} on ${GIVES}`,
+          '',
+          'In a simulation, nothing leaves the wallet but the network fee.',
+          'In a simulation, this lets others take from the wallet later:',
+          `• ${STRANGER} may spend up to 5 eur of token ${EUR}`,
+          `• ${STRANGER} may spend up to 300 base units of token ${BLIND}`,
+          `• ${STRANGER} may take NFT 7 of ${NFT2}`,
+          `• ${STRANGER} may move every NFT of ${NFT2}`,
+          UNSEEN,
+          '',
+          'The policy asks for your approval because:',
+          `- simulation shows that ${STRANGER} may spend up to 5 eur of token ${EUR}, but spender ${STRANGER} is not in the policy`,
+          `- simulation shows that ${STRANGER} may spend up to 300 base units of token ${BLIND}, but token ${BLIND} is not an allowed asset`,
+          `- simulation shows that ${STRANGER} may spend up to 300 base units of token ${BLIND}, but spender ${STRANGER} is not in the policy`,
+          `- simulation shows that ${STRANGER} may take NFT 7 of ${NFT2}, but token ${NFT2} is not an allowed asset`,
+          `- simulation shows that ${STRANGER} may take NFT 7 of ${NFT2}, but spender ${STRANGER} is not in the policy`,
+          `- simulation shows that ${STRANGER} may move every NFT of ${NFT2}, but token ${NFT2} is not an allowed asset`,
+          `- simulation shows that ${STRANGER} may move every NFT of ${NFT2}, but operator ${STRANGER} is not in the policy`,
+        ].join('\n'))
+        // The agent gets them in the structured part of check_transaction.
+        const { call } = await connect({ policy: giving, simulate: true })
+        const checked = await call('check_transaction', { chainId: 31337, to: GIVES, data: pay })
+        expect(checked.structuredContent.simulation.approvals).toEqual([
+          { kind: 'allowance', token: EUR, spender: STRANGER, amount: '500' },
+          { kind: 'allowance', token: BLIND, spender: STRANGER, amount: '300' },
+          { kind: 'nft', token: NFT2, spender: STRANGER, id: '7' },
+          { kind: 'operator', token: NFT2, spender: STRANGER },
+        ])
+      })
+
+      it('refuses an unlimited approval at Permit2 that the agent asks for, and shows one with a limit', async () => {
+        const approve = (amount: bigint) => encodeFunctionData({ abi: parseAbi(['function approve(address token, address spender, uint160 amount, uint48 expiration)']), functionName: 'approve', args: [EUR, STRANGER, amount, 2 ** 48 - 1] })
+        const { call, prompts } = await connect({ policy: giving, simulate: true, elicit: () => ({ action: 'decline' }) })
+        const unlimited = { chainId: 31337, to: PERMIT2, data: approve(2n ** 160n - 1n) }
+        const any = `may spend any amount of token ${EUR} through Permit2 ${PERMIT2}`
+        expect((await call('check_transaction', unlimited)).content[0].text).toBe([
+          `Refused: Call 0x87517c45 on ${PERMIT2}`,
+          `- contract ${PERMIT2} is not in the policy`,
+          `- simulation shows that ${STRANGER} ${any}, but unlimited approvals are not allowed`,
+          `- simulation shows that ${STRANGER} ${any}, but spender ${STRANGER} is not in the policy`,
+        ].join('\n'))
+        expect((await call('send_transaction', unlimited)).isError).toBe(true)
+        expect(prompts).toEqual([]) // refused without asking
+        expect((await call('send_transaction', { chainId: 31337, to: PERMIT2, data: approve(1n) })).isError).toBe(true)
+        expect(prompts).toEqual([[
+          'An agent wants this wallet to sign:',
+          `• Call 0x87517c45 on ${PERMIT2}`,
+          '',
+          'In a simulation, nothing leaves the wallet but the network fee.',
+          'In a simulation, this lets others take from the wallet later:',
+          `• ${STRANGER} may spend up to 0.01 eur of token ${EUR} through Permit2 ${PERMIT2}`,
+          UNSEEN,
+          '',
+          'The policy asks for your approval because:',
+          `- contract ${PERMIT2} is not in the policy`,
+          `- simulation shows that ${STRANGER} may spend up to 0.01 eur of token ${EUR} through Permit2 ${PERMIT2}, but spender ${STRANGER} is not in the policy`,
+        ].join('\n')])
+      })
+
+      it('does not take an allowance that is used up, as in transferFrom, for one that is given', async () => {
+        expect(await form(SPENDS, '0', { policy: giving })).toBe([
+          'An agent wants this wallet to sign:',
+          `• Call ${pay} on ${SPENDS}`,
+          '',
+          'In a simulation, this leaves the wallet:',
+          `• 100 base units of token ${SPENT}`,
+          UNSEEN,
+          '',
+          'The policy asks for your approval because:',
+          `- simulation shows 100 of ${SPENT} leaving the account, which is not an allowed asset`,
+        ].join('\n'))
+      })
+
+      it('runs the second simulation on the block of the first, rather than take what is left for an approval given', async () => {
+        // Between the two, a block is mined in which the allowance changes, so on it the transaction reports another amount left.
+        const setAllowance = (n: bigint) => publicClient.request({ method: 'anvil_setStorageAt', params: [SPENT, toHex(0n, { size: 32 }), toHex(n, { size: 32 })] } as any)
+        let simulations = 0
+        const racing = {
+          ...publicClient,
+          simulateBlocks: async (args: Parameters<typeof publicClient.simulateBlocks>[0]) => {
+            const blocks = await publicClient.simulateBlocks(args)
+            if (++simulations === 1) {
+              await publicClient.request({ method: 'evm_mine', params: [] } as any)
+              await setAllowance(2000n)
+            }
+            return blocks
+          },
+        } as typeof publicClient
+        try {
+          const simulation = await viemSimulator(racing).simulate({ account: signer.address, chainId: 31337, to: SPENDS, value: 0n, data: pay })
+          expect(simulation).toMatchObject({ reverted: false, changes: [{ token: SPENT.toLowerCase(), diff: -100n }], approvals: [] })
+          expect(simulations).toBe(2)
+        } finally {
+          await setAllowance(1000n)
+        }
+      })
+
+      it('says that tokens leave which the simulation cannot read, and lets simulation.onUnavailable decide', async () => {
+        expect(await form(SPILLS, '0', { policy: { ...giving, simulation: { onUnavailable: 'ask' } } })).toBe([
+          'An agent wants this wallet to sign:',
+          `• Call ${pay} on ${SPILLS}`,
+          '',
+          'In a simulation, this leaves the wallet:',
+          `• an amount of token ${LOPSIDED} that the simulation cannot read`,
+          UNSEEN,
+          '',
+          'The policy asks for your approval because:',
+          `- simulation cannot read the tokens that ${LOPSIDED} logs leaving the account`,
+        ].join('\n'))
+      })
+
+      it('counts each NFT on its own, so swapping one for another of the same collection shows', async () => {
+        expect(await form(SWAPS, '0', { policy: giving })).toBe([
+          'An agent wants this wallet to sign:',
+          `• Call ${pay} on ${SWAPS}`,
+          '',
+          'In a simulation, this leaves the wallet:',
+          `• token ${SWAPPED} #7`,
+          UNSEEN,
+          '',
+          'The policy asks for your approval because:',
+          `- simulation shows 1 of ${SWAPPED} (id 7) leaving the account, which is not an allowed asset`,
+        ].join('\n'))
+        const apes = { ...giving, assets: [...giving.assets, { id: 'apes', chain: 'eip155:31337', address: SWAPPED, askAbove: '0' }] }
+        expect((await form(SWAPS, '0', { policy: apes })).split('\n').slice(3)).toEqual([
+          'In a simulation, this leaves the wallet:',
+          '• apes #7',
+          UNSEEN,
+          '',
+          'The policy asks for your approval because:',
+          '- Simulated outflow of 1 apes is above the approval threshold of 0 apes',
+        ])
+      })
+
+      it('reads ERC-1155 transfers, one line per token id', async () => {
+        expect(await form(TRADES, '0', { policy: giving })).toBe([
+          'An agent wants this wallet to sign:',
+          `• Call ${pay} on ${TRADES}`,
+          '',
+          'In a simulation, this leaves the wallet:',
+          `• 5 of token ${ITEMS} #3`,
+          `• 10 of token ${ITEMS} #1`,
+          `• 20 of token ${ITEMS} #2`,
+          UNSEEN,
+          '',
+          'The policy asks for your approval because:',
+          `- simulation shows 35 of ${ITEMS} (id 3, 1, 2) leaving the account, which is not an allowed asset`,
+        ].join('\n'))
+      })
     })
   })
 

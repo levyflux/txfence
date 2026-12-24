@@ -1,7 +1,7 @@
 import { bytesToHex, getTypesForEIP712Domain, keccak256, serializeTransaction, type Address, type LocalAccount, type SignableMessage, type TransactionSerializable } from 'viem'
 import { toAccount } from 'viem/accounts'
 import { decodeTransaction, decodeTypedDataAll, identify, type Intent } from './decode.js'
-import { combine, evaluateEffects, evaluateIntent, evaluateSignature, fmt, type Finding, type Spend, type Verdict } from './evaluate.js'
+import { combine, evaluateApprovals, evaluateEffects, evaluateIntent, evaluateSignature, fmt, type Finding, type Spend, type Verdict } from './evaluate.js'
 import { parsePolicy, type Policy, type PolicyInput } from './policy.js'
 import { MemoryBudgetStore, type BudgetStore, type Charge } from './budget.js'
 import { reason, redact } from './reason.js'
@@ -191,6 +191,13 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
         const effects = evaluateEffects(policy, `eip155:${tx.chainId}`, simulation.changes, spends)
         findings.push(...effects.findings)
         spends = effects.spends
+        if (simulation.approvals) findings.push(...evaluateApprovals(policy, `eip155:${tx.chainId}`, simulation.approvals, intents))
+        // What the simulation cannot read is decided as if it had failed, but the rest is still checked.
+        if (policy.simulation.onUnavailable !== 'allow') {
+          for (const token of simulation.unreadable ?? []) {
+            findings.push({ code: 'simulation-unreadable', verdict: policy.simulation.onUnavailable, message: `simulation cannot read the tokens that ${token} logs leaving the account` })
+          }
+        }
       } catch (error: any) {
         if (policy.simulation.onUnavailable !== 'allow') {
           findings.push({ code: 'simulation-unavailable', verdict: policy.simulation.onUnavailable, message: `simulation failed: ${reason(error, options.secretUrls)}` })
@@ -228,7 +235,15 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
     const { intents, spends, simulation } = checked
     const findings = [...checked.findings]
     let verdict = checked.verdict
-    const sim = simulation ? { ran: true, reverted: simulation.reverted, changes: simulation.changes.map((c) => ({ token: c.token, diff: c.diff })) } : undefined
+    const sim = simulation
+      ? {
+          ran: true,
+          reverted: simulation.reverted,
+          changes: simulation.changes.map((c) => ({ token: c.token, ...(c.id !== undefined && { id: c.id }), diff: c.diff })),
+          ...(simulation.approvals && { approvals: simulation.approvals }),
+          ...(simulation.unreadable && { unreadable: simulation.unreadable }),
+        }
+      : undefined
     let approval: ApprovalResponse | undefined
 
     if (verdict === 'ask') {

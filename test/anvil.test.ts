@@ -93,13 +93,13 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
 
     it('is no change of balance, and the policy decides on the value alone', async () => {
       const simulator = viemSimulator(publicClient)
-      expect(await simulator.simulate({ account: inner.address, chainId: 31337, to: REFUND, value })).toEqual({ reverted: false, changes: [] })
+      expect(await simulator.simulate({ account: inner.address, chainId: 31337, to: REFUND, value })).toEqual({ reverted: false, changes: [], approvals: [] })
       const fence = createFence(inner, { policy: { ...policy, recipients: [...policy.recipients, { address: REFUND }] }, simulator })
       expect(await fence.check({ chainId: 31337, to: REFUND, value })).toMatchObject({ verdict: 'allow', findings: [], simulation: { reverted: false, changes: [] } })
     })
 
     it('is no change of balance either when the account pays itself', async () => {
-      expect(await viemSimulator(publicClient).simulate({ account: inner.address, chainId: 31337, to: inner.address, value })).toEqual({ reverted: false, changes: [] })
+      expect(await viemSimulator(publicClient).simulate({ account: inner.address, chainId: 31337, to: inner.address, value })).toEqual({ reverted: false, changes: [], approvals: [] })
     })
 
     // Before, the simulation failed here, and with onUnavailable: allow nothing checked the token that left.
@@ -109,7 +109,7 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
       const checked = await createFence(inner, { policy: lenient, simulator }).check({ chainId: 31337, to: TAKER, value })
       expect(checked.findings.map((f) => f.code)).toEqual(['simulated-unknown-outflow'])
       expect(checked.verdict).toBe('deny')
-      expect(await simulator.simulate({ account: inner.address, chainId: 31337, to: TAKER, value })).toEqual({ reverted: false, changes: [{ token: TAKER, diff: -20_000n }] })
+      expect(await simulator.simulate({ account: inner.address, chainId: 31337, to: TAKER, value })).toEqual({ reverted: false, changes: [{ token: TAKER, diff: -20_000n }], approvals: [] })
     })
 
     type RawLog = { address: string; topics: string[] }
@@ -134,7 +134,7 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
         await expect(viemSimulator(without(native)).simulate({ account: inner.address, chainId: 31337, to, value })).rejects.toThrow('node did not trace native transfers')
       }
       // Without native coin in the call, there is nothing to log.
-      expect(await viemSimulator(without(native)).simulate({ account: inner.address, chainId: 31337, to: FRIEND, value: 0n })).toEqual({ reverted: false, changes: [] })
+      expect(await viemSimulator(without(native)).simulate({ account: inner.address, chainId: 31337, to: FRIEND, value: 0n })).toEqual({ reverted: false, changes: [], approvals: [] })
     })
 
     // The coin that comes back alone would look like a gain.

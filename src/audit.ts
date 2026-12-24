@@ -1,6 +1,7 @@
 import { appendFile, mkdir, readFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { createHash } from 'node:crypto'
+import type { SimulatedApproval } from './evaluate.js'
 
 export const GENESIS = '0'.repeat(64)
 
@@ -37,7 +38,8 @@ export interface AuditRecord {
   /** Of a signed transaction: a hash of its recipient, value and calldata, so not of its fee. */
   callHash?: string
   error?: string
-  simulation?: { ran: boolean; reverted?: boolean; changes?: { token: string; diff: bigint }[]; error?: string }
+  /** Balance changes (`id` for an NFT or ERC-1155 token) and approvals that the simulation saw, and tokens it could not read leaving. */
+  simulation?: { ran: boolean; reverted?: boolean; changes?: { token: string; id?: bigint; diff: bigint }[]; approvals?: SimulatedApproval[]; unreadable?: string[]; error?: string }
 }
 
 export interface AuditEntry extends AuditRecord {

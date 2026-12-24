@@ -6,14 +6,14 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 
 - **Works with any signer.** Wraps any viem `LocalAccount`: a local key, a KMS or HSM backed custom account, or a provider SDK that hands you a viem account. No vendor account, no hosted service.
 - **Default deny.** Unlisted chains, recipients, contracts, functions, tokens and message types are refused. Errors refuse too.
-- **Reads what the transaction does.** Decodes token transfers, approvals, `setApprovalForAll`, EIP-2612 and DAI permits, Permit2 signatures and EIP-3009 authorizations (how x402 pays). Optionally simulates with `eth_simulateV1` and checks the account's real balance changes, so an allowed router call that would drain a different token is still refused.
+- **Reads what the transaction does.** Decodes token transfers, approvals, `setApprovalForAll`, EIP-2612 and DAI permits, Permit2 signatures and EIP-3009 authorizations (how x402 pays). Optionally simulates with `eth_simulateV1` and checks the account's real balance changes and the approvals it gives, so an allowed router call that would drain a different token, or let someone take it later, is still refused.
 - **Budgets that hold under parallel agents.** Per-transaction caps, rolling windows and rate limits, reserved atomically. Agents that share a store share a budget.
 - **Human approval where you want it.** Amounts above a threshold, or any rule you mark `ask`, go to your approver (Slack, Telegram, a CLI prompt, MCP elicitation). No approver configured means no.
 - **Tamper-evident audit log.** Every decision, approval and signed hash goes into a hash-chained JSONL file. Editing or deleting a line breaks the chain.
 - **Never exposed:** raw hash signing and EIP-7702 delegation. The guarded account cannot do either.
 - **MCP server included.** Any MCP agent (Claude, Cursor, your own) gets a guarded wallet with one config entry, and approvals pop up in the client for the person, not the model.
 
-> Status: early (0.1.x). 342 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
+> Status: early (0.1.x). 381 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
 ## Give an MCP agent a guarded wallet
 
@@ -42,7 +42,7 @@ The agent gets six tools:
 | `sign_typed_data` | EIP-712; permits and Permit2 are checked as approvals |
 | `sign_message` | Plain messages, only if the policy allows them |
 
-When the policy says `ask`, the server asks the person through [MCP elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation): a form in the client showing what will be signed and why it needs approval. With `--simulate`, it also lists what leaves the wallet in the simulation. Clients without elicitation get a refusal, never a silent yes. Refusals come back as tool errors with the reasons and "do not retry this request in another form". When something else fails, the agent gets a short reason in the words of the node. The RPC URL, which often has an API key in it, and signed transactions are taken out of it.
+When the policy says `ask`, the server asks the person through [MCP elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation): a form in the client showing what will be signed and why it needs approval. With `--simulate`, it also lists what leaves the wallet in the simulation, and what the transaction lets others take later. Clients without elicitation get a refusal, never a silent yes. Refusals come back as tool errors with the reasons and "do not retry this request in another form". When something else fails, the agent gets a short reason in the words of the node. The RPC URL, which often has an API key in it, and signed transactions are taken out of it.
 
 `send_transaction` waits for the result. But once the payment is signed, it answers before clients built on the official TypeScript SDK give up, which is after 60 s by default. If the result is not known by then, or the node does not say whether it took the payment, the answer is not an error: it has the hash, `status: "unknown"` and a warning not to send the payment again. If your client gives up sooner, raise its timeout.
 
@@ -64,7 +64,7 @@ Budgets and the hash-chained audit log live in `--state`. Check the log any time
 npx txfence verify-audit --state /path/to/.txfence
 ```
 
-Other flags: `--simulate` (check balance changes with `eth_simulateV1` before signing; the RPC must support it), `--approvals none`, `--scope NAME`, several `--rpc` for several chains.
+Other flags: `--simulate` (check balance changes and approvals with `eth_simulateV1` before signing; the RPC must support it), `--approvals none`, `--scope NAME`, several `--rpc` for several chains.
 
 > The key in `env` is fine for experiments and small hot wallets. For more, use the library with a KMS or HSM signer, so the key never sits in a config file.
 
@@ -192,7 +192,7 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 
 1. **Decode** the transaction or EIP-712 message into intents: native transfer, token transfer, approval, operator approval, contract call, deployment, message.
 2. **Evaluate** each intent against the policy. Pure function, no I/O.
-3. **Simulate** (optional) and check every outflow of the account against the assets and their limits.
+3. **Simulate** (optional) and check every outflow of the account against the assets and their limits, and every approval it gives as if it were in the calldata.
 4. **Check budgets and rate limits** against the store.
 5. The worst finding wins: `deny`, otherwise `ask` the approver, otherwise `allow`. The approver gets the intents, the findings and, if the transaction was simulated, the simulation.
 6. **Reserve** the budget atomically, **sign** with the inner account, **log** the decision. A failed signature releases the reservation.
@@ -203,9 +203,10 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 
 - txfence can only stop what goes through it. If the agent process can read the raw key, it can bypass the fence. Keep the key in a separate process, KMS or HSM.
 - Wallets that sign over JSON-RPC (`eth_sendTransaction` to a browser wallet) cannot be wrapped this way.
-- Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). Approvals granted *inside* a contract call are not yet detected from simulation. It reads `Transfer` events, so it does not see ERC-1155 tokens, or a token that leaves without that event, like a wrapped coin when it is unwrapped. It counts NFTs per collection: one NFT out and another of the same collection in look like no change. The approval form says so.
+- Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). It reads standard token events: transfers and approvals of ERC-20, ERC-721 and ERC-1155 tokens, and Permit2 allowances. It does not see a token that leaves without such an event, like a wrapped coin when it is unwrapped, nor other rights that a transaction may give, such as owning a contract that holds tokens. The approval form says so. An ERC-1155 transfer out of the wallet that it cannot read is decided by `simulation.onUnavailable`, and the rest is still checked.
+- Many tokens report an approval also when `transferFrom` uses an allowance up. To tell the two apart, `viemSimulator` simulates the transaction once more between reads of each allowance, which is one more request to the node. The second runs on the block of the first. If the node runs it on another block, or does not say which, every allowance counts as given. So does an allowance it cannot read.
 - Allowances (`approve`, EIP-2612, Permit2 `PermitSingle` and `PermitBatch`) are capped per approval but do not count against `windows`. Only approve spenders you trust.
-- `approve(x, 0)` takes back a token allowance, but on an NFT contract it lets `x` take NFT 0, and the calldata does not show which of the two it is. It passes if the contract is in `assets`, or if `x` is in `recipients` or `contracts`. So if you list an NFT contract in `assets`, anyone can be approved for its NFT 0. Listing it in `contracts` does not do that.
+- `approve(x, 0)` takes back a token allowance, but on an NFT contract it lets `x` take NFT 0, and the calldata does not show which of the two it is. It passes if the contract is in `assets`, or if `x` is in `recipients` or `contracts`. So if you list an NFT contract in `assets`, anyone can be approved for its NFT 0, unless the transaction is simulated: then the approval of NFT 0 shows, and `x` is checked. Listing the contract in `contracts` does not do that.
 - If the MCP client gives up before `send_transaction` answers, the agent does not see the hash of a payment that may be out. It is in the audit log, and `transaction_status` needs it.
 - `transaction_status` says that a payment was not made only if it finds what happened instead: that it failed, or which other transaction used its nonce. A node that does not keep the past cannot always show that, and payments signed by txfence 0.1.2 or older have no nonce in the log. The answer then stays `unknown`, and the owner has to look the wallet up in a block explorer.
 - If the owner raises the fee of a payment in another wallet, the server tells by the time of the block that it is this payment, and not an equal one from before. If the block seems to be older than the request, for example because the clock of this computer is fast, the answer is `unknown`, and only the owner can say whether this payment was made. An equal payment that the owner sent just before the request looks like a raised fee if the node did not know it yet and it is mined after the request. The server then takes it for this payment.
@@ -221,7 +222,7 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 ## Roadmap
 
 - Compile the same policy to on-chain enforcement: Safe Zodiac Roles, ERC-7579 hooks and session policies, ERC-7715 permission requests.
-- Simulated approval detection; Solana.
+- Solana.
 - Adapters: Open Wallet Standard policy executable, OKX Agentic Wallet and other custodial signers as backends.
 - Redis and Postgres budget stores for agents on several machines.
 

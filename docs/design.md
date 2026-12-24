@@ -32,4 +32,5 @@ Out of scope (for the off-chain engine):
 
 1. Done: MCP server (`txfence` bin) with approvals through MCP elicitation. Approval prompts go to the client UI, which the model cannot answer for the person; clients without elicitation are refused.
 2. Policy compiler: Zodiac Roles, ERC-7579 hooks and session policies, ERC-7715 permission requests. The off-chain engine stays as the fast, explainable first line.
-3. Simulated approval events, Solana, Redis/Postgres stores, OWS and custodial backends.
+3. Done: simulated approval events (ERC-20, ERC-721, ERC-1155, Permit2), and ERC-1155 transfers.
+4. Solana, Redis/Postgres stores, OWS and custodial backends.

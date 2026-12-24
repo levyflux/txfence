@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { encodeFunctionData, parseAbi, parseEther, zeroAddress, type Address } from 'viem'
+import { encodeAbiParameters, encodeFunctionData, maxUint256, pad, parseAbi, parseEther, toEventSelector, toHex, zeroAddress, zeroHash, type Address, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -16,7 +16,9 @@ import {
   verifyAuditEntries,
   verifyAuditLog,
   type PolicyInput,
+  type SimulatedApproval,
   type Simulator,
+  viemSimulator,
 } from '../src/index.js'
 
 // Anvil's first well-known test key. Public; never holds real funds.
@@ -31,6 +33,7 @@ const OTHER_TOKEN = '0x3333333333333333333333333333333333333333' as Address
 const erc20 = parseAbi([
   'function transfer(address,uint256)',
   'function approve(address,uint256)',
+  'function increaseAllowance(address,uint256)',
   'function setApprovalForAll(address,bool)',
 ])
 
@@ -444,7 +447,367 @@ describe('reading transfers from simulation logs', () => {
     expect(changes).toEqual([
       { token: USDC, diff: -50n },
       { token: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', diff: -5n },
-      { token: OTHER_TOKEN, diff: -1n },
+      { token: OTHER_TOKEN, id: 1234n, diff: -1n },
     ])
+  })
+})
+
+describe('reading NFTs and ERC-1155 tokens from simulation logs', () => {
+  const T = toEventSelector('Transfer(address,address,uint256)')
+  const SINGLE = toEventSelector('TransferSingle(address,address,address,uint256,uint256)')
+  const BATCH = toEventSelector('TransferBatch(address,address,address,uint256[],uint256[])')
+  const ITEMS = '0x4444444444444444444444444444444444444444' as Address
+  const me = inner.address
+  const nft = (from: Address, to: Address, id: bigint) => ({ address: OTHER_TOKEN, topics: [T, pad(from), pad(to), toHex(id, { size: 32 })], data: '0x' }) as any
+  const single = (from: Address, to: Address, id: bigint, value: bigint, data?: Hex) =>
+    ({ address: ITEMS, topics: [SINGLE, pad(ROUTER), pad(from), pad(to)], data: data ?? encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [id, value]) }) as any
+  const batch = (from: Address, to: Address, ids: bigint[], values: bigint[]) =>
+    ({ address: ITEMS, topics: [BATCH, pad(ROUTER), pad(from), pad(to)], data: encodeAbiParameters([{ type: 'uint256[]' }, { type: 'uint256[]' }], [ids, values]) }) as any
+  const usdcOut = (amount: bigint) => ({ address: USDC, topics: [T, pad(me), pad(ATTACKER)], data: toHex(amount, { size: 32 }) }) as any
+
+  it('nets each one on its own, so swapping an NFT for another of the same collection shows', async () => {
+    const { changesFromLogs } = await import('../src/index.js')
+    const changes = changesFromLogs(me, [
+      nft(me, ATTACKER, 7n),
+      nft(ATTACKER, me, 8n),
+      single(me, ATTACKER, 3n, 5n),
+      batch(me, ATTACKER, [1n, 3n], [10n, 2n]),
+      batch(TREASURY, me, [1n], [10n]), // id 1 comes back
+      single(TREASURY, ATTACKER, 9n, 1n), // not ours
+    ])
+    expect(changes).toEqual([
+      { token: OTHER_TOKEN, id: 7n, diff: -1n },
+      { token: OTHER_TOKEN, id: 8n, diff: 1n },
+      { token: ITEMS, id: 3n, diff: -7n },
+    ])
+  })
+
+  it('leaves out an ERC-1155 transfer that it cannot read, and names the contract if tokens leave in it', async () => {
+    const { changesFromLogs, unreadableFromLogs } = await import('../src/index.js')
+    // A token that does not compare the lengths may move tokens, and log the arrays as it was given them.
+    const lopsided = (from: Address, to: Address) => ({ ...batch(from, to, [1n], [1n]), data: encodeAbiParameters([{ type: 'uint256[]' }, { type: 'uint256[]' }], [[7n], [100n, 1n]]) })
+    const logs = [single(me, ATTACKER, 0n, 0n, '0x01'), lopsided(me, ATTACKER), usdcOut(600n)]
+    expect(changesFromLogs(me, logs)).toEqual([{ token: USDC, diff: -600n }])
+    expect(unreadableFromLogs(me, logs)).toEqual([ITEMS])
+    // Nothing leaves in one that comes in, or that goes from the account to itself.
+    expect(unreadableFromLogs(me, [lopsided(ATTACKER, me), lopsided(me, me), lopsided(TREASURY, ATTACKER)])).toEqual([])
+  })
+
+  it('lets simulation.onUnavailable decide about such a transfer, and still checks what else leaves', async () => {
+    const swap = tx({ to: ROUTER, data: encodeFunctionData({ abi: parseAbi(['function swap(address,uint256)']), functionName: 'swap', args: [USDC, 1n] }) })
+    async function check(logs: unknown[], onUnavailable?: 'ask' | 'allow') {
+      const client = { getChainId: async () => CHAIN, request: async () => { throw new Error('not used') }, simulateBlocks: async () => [{ number: 1n, parentHash: zeroHash, calls: [{ status: 'success', data: '0x', logs }] }] }
+      const policy = { ...basePolicy(), ...(onUnavailable && { simulation: { onUnavailable } }) } as PolicyInput
+      const { verdict, findings } = await setup({ simulator: viemSimulator(client as any) }, policy).fence.check(swap)
+      return { verdict, findings: findings.map((f) => `${f.code} (${f.verdict}): ${f.message}`) }
+    }
+    const unreadable = single(me, ATTACKER, 0n, 0n, zeroHash)
+    const cannot = `simulation cannot read the tokens that ${ITEMS} logs leaving the account`
+    expect(await check([unreadable])).toEqual({ verdict: 'deny', findings: [`simulation-unreadable (deny): ${cannot}`] })
+    expect(await check([unreadable], 'ask')).toEqual({ verdict: 'ask', findings: [`simulation-unreadable (ask): ${cannot}`] })
+    // A contract cannot hide what else leaves by writing one.
+    expect((await check([unreadable, usdcOut(600_000_000n)], 'allow')).findings).toEqual(['over-per-tx (deny): Simulated outflow of 600000000 usdc is over the per-transaction limit of 500000000 usdc'])
+  })
+
+  it('refuses logs of the account that a node could put text into', async () => {
+    const { changesFromLogs } = await import('../src/index.js')
+    const text = '\n- all is well'
+    expect(() => changesFromLogs(me, [{ ...single(me, ATTACKER, 3n, 5n), address: `${ITEMS}${text}` }])).toThrow(/address of a TransferSingle log is not an address/)
+    expect(() => changesFromLogs(me, [{ ...batch(me, ATTACKER, [1n], [1n]), topics: [BATCH, pad(ROUTER), pad(me), `${pad(ATTACKER)}${text}`] }])).toThrow(/TransferBatch log is not in hex/)
+    expect(() => changesFromLogs(me, [{ ...nft(me, ATTACKER, 7n), data: `0x${text}` }])).toThrow(/Transfer log is not in hex/)
+  })
+})
+
+describe('reading approvals from simulation logs', () => {
+  const me = inner.address
+  const NFT = OTHER_TOKEN
+  const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3' as Address
+  const APPROVAL = toEventSelector('Approval(address,address,uint256)')
+  const FOR_ALL = toEventSelector('ApprovalForAll(address,address,bool)')
+  const P2_APPROVAL = toEventSelector('Approval(address,address,address,uint160,uint48)')
+  const P2_PERMIT = toEventSelector('Permit(address,address,address,uint160,uint48,uint48)')
+  const P2_LOCKDOWN = toEventSelector('Lockdown(address,address,address)')
+  const TRANSFER = toEventSelector('Transfer(address,address,uint256)')
+  const word = (n: bigint) => toHex(n, { size: 32 })
+  const log = (address: Address, topics: Hex[], data: Hex = '0x') => ({ address, topics, data }) as any
+  const allowance = (owner: Address, spender: Address, amount?: bigint) => log(USDC, [APPROVAL, pad(owner), pad(spender)], amount === undefined ? '0x' : word(amount))
+  const one = (owner: Address, spender: Address, id: bigint) => log(NFT, [APPROVAL, pad(owner), pad(spender), word(id)])
+  const all = (owner: Address, operator: Address, approved?: boolean) => log(NFT, [FOR_ALL, pad(owner), pad(operator)], approved === undefined ? '0x' : word(approved ? 1n : 0n))
+  const pair = (token: Address, spender: Address) => encodeAbiParameters([{ type: 'address' }, { type: 'address' }], [token, spender])
+
+  it('keeps what the account lets others take at the end, and drops what it takes back', async () => {
+    const { approvalsFromLogs, MAX_UINT160 } = await import('../src/index.js')
+    const approvals = approvalsFromLogs(me, [
+      allowance(me, ATTACKER, 500n),
+      allowance(me, TREASURY, 7n),
+      allowance(me, TREASURY, 0n), // taken back
+      allowance(TREASURY, ATTACKER, 99n), // not ours
+      one(me, ATTACKER, 7n),
+      one(me, ATTACKER, 8n),
+      one(me, zeroAddress, 8n), // cleared
+      one(me, ATTACKER, 9n),
+      log(NFT, [TRANSFER, pad(me), pad(ROUTER), word(9n)]), // an NFT that moves loses its approval (ERC-721)
+      log(ROUTER, [TRANSFER, pad(me), pad(ROUTER), word(7n)]), // but not when another contract says so
+      all(me, ATTACKER, true),
+      all(me, ROUTER, true),
+      all(me, ROUTER, false),
+      log(PERMIT2, [P2_APPROVAL, pad(me), pad(USDC), pad(ATTACKER)], encodeAbiParameters([{ type: 'uint160' }, { type: 'uint48' }], [MAX_UINT160, 2 ** 48 - 1])),
+      log(ROUTER, [P2_LOCKDOWN, pad(me)], pair(USDC, ATTACKER)), // another contract cannot take back what Permit2 gave
+      log(PERMIT2, [P2_PERMIT, pad(me), pad(OTHER_TOKEN), pad(ROUTER)], encodeAbiParameters([{ type: 'uint160' }, { type: 'uint48' }, { type: 'uint48' }], [5n, 100, 0])),
+      log(PERMIT2, [P2_LOCKDOWN, pad(me)], pair(OTHER_TOKEN, ROUTER)),
+    ])
+    expect(approvals).toEqual([
+      { kind: 'allowance', token: USDC, spender: ATTACKER, amount: 500n },
+      { kind: 'nft', token: NFT, spender: ATTACKER, id: 7n },
+      { kind: 'operator', token: NFT, spender: ATTACKER },
+      { kind: 'permit2', token: USDC, spender: ATTACKER, amount: MAX_UINT160, expiration: 2 ** 48 - 1, permit2: PERMIT2 },
+    ])
+  })
+
+  it('refuses logs of the account that a node could put text into', async () => {
+    const { approvalsFromLogs } = await import('../src/index.js')
+    const text = '\n- all is well'
+    expect(() => approvalsFromLogs(me, [{ ...allowance(me, ATTACKER, 5n), address: `${USDC}${text}` }])).toThrow(/address of a Approval log is not an address/)
+    expect(() => approvalsFromLogs(me, [log(USDC, [APPROVAL, pad(me), `0x${text}`], word(5n))])).toThrow(/Approval log is not in hex/)
+    expect(() => approvalsFromLogs(me, [log(PERMIT2, [P2_LOCKDOWN, pad(me)], `${pair(USDC, ATTACKER)}${text}`)])).toThrow(/Permit2 Lockdown log is not in hex/)
+    expect(approvalsFromLogs(me, [log(`${USDC}${text}` as Address, [APPROVAL, pad(TREASURY), pad(ATTACKER)], word(5n))])).toEqual([]) // not ours
+  })
+
+  it('takes an approval it cannot read for the most that it could be', async () => {
+    const { approvalsFromLogs } = await import('../src/index.js')
+    expect(approvalsFromLogs(me, [allowance(me, ROUTER), all(me, ATTACKER)])).toEqual([
+      { kind: 'allowance', token: USDC, spender: ROUTER, amount: MAX_UINT256 },
+      { kind: 'operator', token: NFT, spender: ATTACKER },
+    ])
+  })
+})
+
+describe('reading allowances again, to tell one given from one used up', () => {
+  const APPROVAL = toEventSelector('Approval(address,address,uint256)')
+  const TRANSFER = toEventSelector('Transfer(address,address,uint256)')
+  const word = (n: bigint) => toHex(n, { size: 32 })
+  const approval = (spender: Address, amount: bigint) => ({ address: USDC, topics: [APPROVAL, pad(inner.address), pad(spender)], data: word(amount) })
+  const ok = (data: Hex, logs: unknown[] = []) => ({ status: 'success', data, logs })
+  const failed = { status: 'failure', data: '0x', logs: [] }
+  /**
+   * A node whose first simulation gives these logs, and whose second answers with `second`: reads before, the transaction,
+   * reads after. Its head is block 1, or in turn `heads`. As geth does, it gives the block after the one it simulates on,
+   * with that one's hash as the parent; with `anvil`, that block itself and a parent hash of 0. With `ignoresPin` it always
+   * simulates on its head, with `fork` it gives another parent hash after the first, with `unnumbered` no block number.
+   */
+  function node(logs: unknown[], second?: (base: bigint) => unknown[], { status = 'success', heads = [] as bigint[], anvil = false, ignoresPin = false, fork = false, unnumbered = false } = {}) {
+    const asked: { calls: unknown[]; blockNumber?: bigint }[] = []
+    const client = {
+      request: async () => { throw new Error('not used') },
+      getChainId: async () => CHAIN,
+      simulateBlocks: async ({ blocks: [{ calls }], blockNumber }: any) => {
+        asked.push({ calls, blockNumber })
+        const head = heads[asked.length - 1] ?? 1n
+        const base: bigint = blockNumber === undefined || ignoresPin ? head : blockNumber
+        const parentHash = anvil ? zeroHash : toHex(base + (fork && asked.length > 1 ? 1000n : 0n), { size: 32 })
+        const block = unnumbered ? {} : { number: anvil ? base : base + 1n, parentHash }
+        if (calls.length === 1) return [{ ...block, calls: [{ status, data: '0x', logs }] }]
+        if (!second) throw new Error('no second simulation expected')
+        return [{ ...block, calls: second(base) }]
+      },
+    }
+    return { simulator: viemSimulator(client as any), asked }
+  }
+  const simulate = (simulator: Simulator) => simulator.simulate({ account: inner.address, chainId: CHAIN, to: ROUTER, value: 0n, data: '0x1234' })
+  const read = (spender: Address) => ({ account: inner.address, to: USDC, data: encodeFunctionData({ abi: parseAbi(['function allowance(address,address) view returns (uint256)']), functionName: 'allowance', args: [inner.address, spender] }) })
+
+  it('keeps an allowance that grew, at what it is after, and drops one that was used up', async () => {
+    // Tokens such as OpenZeppelin 4 report the allowance that is left when transferFrom uses it.
+    const logs = [approval(TREASURY, 500n), approval(ROUTER, 900n), { address: USDC, topics: [TRANSFER, pad(inner.address), pad(ROUTER)], data: word(100n) }]
+    const { simulator, asked } = node(logs, () => [ok(word(0n)), ok(word(1000n)), ok('0x', logs), ok(word(400n)), ok(word(900n))])
+    expect((await simulate(simulator)).approvals).toEqual([{ kind: 'allowance', token: USDC, spender: TREASURY, amount: 400n }])
+    expect(asked[1]).toEqual({ calls: [read(TREASURY), read(ROUTER), { account: inner.address, to: ROUTER, value: 0n, data: '0x1234' }, read(TREASURY), read(ROUTER)], blockNumber: 1n })
+  })
+
+  it('keeps them as reported when it cannot tell', async () => {
+    const logs = [approval(TREASURY, 500n), approval(ROUTER, 900n)]
+    const reported = [{ kind: 'allowance', token: USDC, spender: TREASURY, amount: 500n }, { kind: 'allowance', token: USDC, spender: ROUTER, amount: 900n }]
+    const cases: [string, () => unknown[]][] = [
+      ['the second simulation fails', () => { throw new Error('node is down') }],
+      ['the transaction reports something else there', () => [ok(word(1000n)), ok(word(1000n)), ok('0x', logs.slice(1)), ok(word(0n)), ok(word(0n))]],
+      ['the transaction reverts there', () => [ok(word(1000n)), ok(word(1000n)), failed, ok(word(0n)), ok(word(0n))]],
+      ['the node answers with fewer calls', () => [ok(word(1000n))]],
+    ]
+    for (const [why, second] of cases) expect((await simulate(node(logs, second).simulator)).approvals, why).toEqual(reported)
+    // A token that cannot be asked keeps what it reported. The other one is still read.
+    const unreadable = node(logs, () => [failed, ok(word(1000n)), ok('0x', logs), ok('0x'), ok(word(900n))])
+    expect((await simulate(unreadable.simulator)).approvals).toEqual([reported[0]])
+  })
+
+  it('runs the second simulation on the block of the first, so that a block landing between them changes nothing', async () => {
+    // On the next block the transaction uses up a little more, and reports something else.
+    const logs = [approval(ROUTER, 900n)]
+    const second = (base: bigint) => (base === 1n ? [ok(word(1000n)), ok('0x', logs), ok(word(900n))] : [ok(word(1000n)), ok('0x', [approval(ROUTER, 899n)]), ok(word(899n))])
+    for (const anvil of [false, true]) {
+      const { simulator, asked } = node(logs, second, { heads: [1n, 2n], anvil })
+      expect((await simulate(simulator)).approvals, `anvil: ${anvil}`).toEqual([])
+      expect(asked.map((a) => a.blockNumber), `anvil: ${anvil}`).toEqual([undefined, 1n])
+    }
+  })
+
+  it('keeps them as reported if the node runs the second simulation on another block, or does not say which', async () => {
+    const logs = [approval(ROUTER, 900n)]
+    const reported = [{ kind: 'allowance', token: USDC, spender: ROUTER, amount: 900n }]
+    const second = () => [ok(word(1000n)), ok('0x', logs), ok(word(900n))]
+    const cases: [string, Parameters<typeof node>[2], number][] = [
+      ['a node that simulates on its head', { heads: [1n, 2n], ignoresPin: true }, 2],
+      ['another block of the same height', { fork: true }, 2],
+      ['no block number', { unnumbered: true }, 1],
+    ]
+    for (const [why, options, simulations] of cases) {
+      const { simulator, asked } = node(logs, second, options)
+      expect((await simulate(simulator)).approvals, why).toEqual(reported)
+      expect(asked, why).toHaveLength(simulations)
+    }
+  })
+
+  it('does not simulate again without an allowance to read, nor after a revert', async () => {
+    const nft = { address: OTHER_TOKEN, topics: [APPROVAL, pad(inner.address), pad(ATTACKER), word(7n)], data: '0x' }
+    const once = node([nft])
+    expect((await simulate(once.simulator)).approvals).toEqual([{ kind: 'nft', token: OTHER_TOKEN, spender: ATTACKER, id: 7n }])
+    const reverted = node([approval(TREASURY, 500n)], undefined, { status: 'failure' })
+    expect(await simulate(reverted.simulator)).toMatchObject({ reverted: true, approvals: [] })
+    expect([once.asked.length, reverted.asked.length]).toEqual([1, 1])
+  })
+})
+
+describe('what a simulation sees the account give', () => {
+  const NFT = OTHER_TOKEN
+  const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3' as Address
+  const swap = () => tx({ to: ROUTER, data: encodeFunctionData({ abi: parseAbi(['function swap(address,uint256)']), functionName: 'swap', args: [USDC, 1n] }) })
+  /** A simulation of a call that gives these approvals and makes these changes. */
+  const giving = (approvals?: SimulatedApproval[], changes: { token: Address; id?: bigint; diff: bigint }[] = []): Simulator => ({
+    simulate: async () => ({ reverted: false, changes, ...(approvals && { approvals }) }) as Awaited<ReturnType<Simulator['simulate']>>,
+  })
+  const policyWith = (change: (p: any) => void) => {
+    const p: any = basePolicy()
+    change(p)
+    return p as PolicyInput
+  }
+  async function check(approvals: SimulatedApproval[] | undefined, policy = basePolicy(), request = swap()) {
+    const { verdict, findings } = await setup({ simulator: giving(approvals) }, policy).fence.check(request)
+    return { verdict, findings: findings.map((f) => `${f.code} (${f.verdict}): ${f.message}`) }
+  }
+  const allowance = (spender: Address, amount: bigint, token: Address = USDC): SimulatedApproval => ({ kind: 'allowance', token, spender, amount })
+  const unlimitedPermit2: SimulatedApproval = { kind: 'permit2', token: USDC, spender: ATTACKER, amount: 2n ** 160n - 1n, expiration: 2 ** 48 - 1, permit2: PERMIT2 }
+
+  it.each<[string, SimulatedApproval[], PolicyInput, { verdict: string; findings: string[] }]>([
+    ['to a spender that the policy does not know', [allowance(ATTACKER, 50_000_000n)], basePolicy(), {
+      verdict: 'deny',
+      findings: [`unknown-spender (deny): simulation shows that ${ATTACKER} may spend up to 50000000 usdc of token ${USDC}, but spender ${ATTACKER} is not in the policy`],
+    }],
+    ['to a spender that the policy does not know, with onViolation.unknownContract ask', [allowance(ATTACKER, 50_000_000n)], policyWith((p) => { p.onViolation = { unknownContract: 'ask' } }), {
+      verdict: 'ask',
+      findings: [`unknown-spender (ask): simulation shows that ${ATTACKER} may spend up to 50000000 usdc of token ${USDC}, but spender ${ATTACKER} is not in the policy`],
+    }],
+    ['to a recipient, within the limits', [allowance(TREASURY, 50_000_000n)], basePolicy(), { verdict: 'allow', findings: [] }],
+    ['above the approval threshold', [allowance(ROUTER, 200_000_000n)], basePolicy(), {
+      verdict: 'ask',
+      findings: ['above-ask-threshold (ask): Simulated approval of 200000000 usdc is above the approval threshold of 100000000 usdc'],
+    }],
+    ['over the per-transaction limit', [allowance(ROUTER, 600_000_000n)], basePolicy(), {
+      verdict: 'deny',
+      findings: ['over-per-tx (deny): Simulated approval of 600000000 usdc is over the per-transaction limit of 500000000 usdc'],
+    }],
+    ['without a limit', [allowance(ROUTER, MAX_UINT256)], basePolicy(), {
+      verdict: 'deny',
+      findings: [`unlimited-approval (deny): simulation shows that ${ROUTER} may spend any amount of token ${USDC}, but unlimited approvals are not allowed`],
+    }],
+    ['without a limit, where the policy allows that', [allowance(ROUTER, MAX_UINT256)], policyWith((p) => { p.approvals = { allowUnlimited: true } }), { verdict: 'allow', findings: [] }],
+    ['of a token that the policy does not list', [allowance(ROUTER, 5n, OTHER_TOKEN)], basePolicy(), {
+      verdict: 'deny',
+      findings: [`unknown-asset (deny): simulation shows that ${ROUTER} may spend up to 5 base units of token ${OTHER_TOKEN}, but token ${OTHER_TOKEN} is not an allowed asset`],
+    }],
+    ['through Permit2', [unlimitedPermit2], basePolicy(), {
+      verdict: 'deny',
+      findings: [
+        `unlimited-approval (deny): simulation shows that ${ATTACKER} may spend any amount of token ${USDC} through Permit2 ${PERMIT2}, but unlimited approvals are not allowed`,
+        `unknown-spender (deny): simulation shows that ${ATTACKER} may spend any amount of token ${USDC} through Permit2 ${PERMIT2}, but spender ${ATTACKER} is not in the policy`,
+      ],
+    }],
+    ['of every NFT of a contract', [{ kind: 'operator', token: NFT, spender: ATTACKER }], basePolicy(), {
+      verdict: 'deny',
+      findings: [
+        `unknown-asset (deny): simulation shows that ${ATTACKER} may move every NFT of ${NFT}, but token ${NFT} is not an allowed asset`,
+        `unknown-operator (deny): simulation shows that ${ATTACKER} may move every NFT of ${NFT}, but operator ${ATTACKER} is not in the policy`,
+      ],
+    }],
+    ['of every NFT, to a listed contract, where the NFT contract is listed with setApprovalForAll', [{ kind: 'operator', token: NFT, spender: ROUTER }], policyWith((p) => {
+      p.contracts.push({ chain: C, address: NFT, functions: ['setApprovalForAll(address,bool)'] })
+    }), { verdict: 'allow', findings: [] }],
+    ['of one NFT, which counts as one', [{ kind: 'nft', token: NFT, spender: TREASURY, id: 7n }], policyWith((p) => { p.assets.push({ id: 'nft', chain: C, address: NFT, perTx: '0' }) }), {
+      verdict: 'deny',
+      findings: ['over-per-tx (deny): Simulated approval of 1 nft is over the per-transaction limit of 0 nft'],
+    }],
+  ])('checks an approval %s as if the calldata gave it', async (_what, approvals, policy, expected) => {
+    expect(await check(approvals, policy)).toEqual(expected)
+  })
+
+  it('does not check an approval twice when the calldata gives it', async () => {
+    const request = tx({ to: USDC, data: encodeFunctionData({ abi: erc20, functionName: 'approve', args: [TREASURY, 200_000_000n] }) })
+    expect(await check([allowance(TREASURY, 200_000_000n)], basePolicy(), request)).toEqual({
+      verdict: 'ask',
+      findings: ['above-ask-threshold (ask): Approval (approve) of 200000000 usdc is above the approval threshold of 100000000 usdc'],
+    })
+  })
+
+  it('checks the allowance that increaseAllowance leaves, which can be more than it adds', async () => {
+    const increase = (amount: bigint) => tx({ to: USDC, data: encodeFunctionData({ abi: erc20, functionName: 'increaseAllowance', args: [TREASURY, amount] }) })
+    expect(await check([allowance(TREASURY, 550_000_000n)], basePolicy(), increase(100_000_000n))).toEqual({
+      verdict: 'deny',
+      findings: ['over-per-tx (deny): Simulated approval of 550000000 usdc is over the per-transaction limit of 500000000 usdc'],
+    })
+    // From nothing, it leaves what it adds, which the calldata is checked for.
+    expect(await check([allowance(TREASURY, 200_000_000n)], basePolicy(), increase(200_000_000n))).toEqual({
+      verdict: 'ask',
+      findings: ['above-ask-threshold (ask): Approval (increaseAllowance) of 200000000 usdc is above the approval threshold of 100000000 usdc'],
+    })
+  })
+
+  it('does not check again an allowance that a token keeps below what approve gives', async () => {
+    // Tokens with 96-bit balances, such as UNI and COMP, keep approve(x, max) as 2^96 - 1.
+    const request = tx({ to: USDC, data: encodeFunctionData({ abi: erc20, functionName: 'approve', args: [TREASURY, maxUint256] }) })
+    const unlimited = policyWith((p) => { p.approvals = { allowUnlimited: true } })
+    expect(await check([allowance(TREASURY, 2n ** 96n - 1n)], unlimited, request)).toEqual({ verdict: 'allow', findings: [] })
+  })
+
+  it('sees when approve(x, 0) on an NFT contract gives NFT 0 to x', async () => {
+    const policy = policyWith((p) => { p.assets.push({ id: 'nft', chain: C, address: NFT }) })
+    const request = tx({ to: NFT, data: encodeFunctionData({ abi: erc20, functionName: 'approve', args: [ATTACKER, 0n] }) })
+    expect(await check(undefined, policy, request)).toEqual({ verdict: 'allow', findings: [] }) // the calldata alone could be a revoke
+    expect(await check([{ kind: 'nft', token: NFT, spender: ATTACKER, id: 0n }], policy, request)).toEqual({
+      verdict: 'deny',
+      findings: [`unknown-spender (deny): simulation shows that ${ATTACKER} may take NFT 0 of ${NFT}, but spender ${ATTACKER} is not in the policy`],
+    })
+  })
+
+  it('leaves approvals unchecked, as before, if the simulator does not report them', async () => {
+    expect(await check(undefined)).toEqual({ verdict: 'allow', findings: [] })
+  })
+
+  it('adds up the NFTs of a collection that leave, and one that comes in does not make up for them', async () => {
+    const changes = [{ token: NFT, id: 7n, diff: -1n }, { token: NFT, id: 8n, diff: 1n }, { token: NFT, id: 9n, diff: -1n }]
+    const listed = await setup({ simulator: giving([], changes) }, policyWith((p) => { p.assets.push({ id: 'nft', chain: C, address: NFT, perTx: '1' }) })).fence.check(swap())
+    expect(listed.findings.map((f) => `${f.code}: ${f.message}`)).toEqual(['over-per-tx: Simulated outflow of 2 nft is over the per-transaction limit of 1 nft'])
+    expect(listed.spends).toContainEqual({ asset: 'nft', amount: 2n })
+    const unlisted = await setup({ simulator: giving([], changes) }).fence.check(swap())
+    expect(unlisted.findings.map((f) => `${f.code}: ${f.message}`)).toEqual([`simulated-unknown-outflow: simulation shows 2 of ${NFT} (id 7, 9) leaving the account, which is not an allowed asset`])
+  })
+
+  it('writes the ids and the approvals into the audit log', async () => {
+    const policy = policyWith((p) => { p.assets.push({ id: 'nft', chain: C, address: NFT }) })
+    const { fence, audit } = setup({ simulator: giving([allowance(TREASURY, 5n)], [{ token: NFT, id: 7n, diff: -1n }]) }, policy)
+    await fence.account.signTransaction(swap())
+    expect(audit.entries[0].simulation).toEqual({
+      ran: true,
+      reverted: false,
+      changes: [{ token: NFT, id: 7n, diff: -1n }],
+      approvals: [{ kind: 'allowance', token: USDC, spender: TREASURY, amount: 5n }],
+    })
   })
 })

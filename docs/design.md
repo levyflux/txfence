@@ -20,7 +20,7 @@ Out of scope (for the off-chain engine):
 
 ## Decisions
 
-- **Default deny, fail closed.** Unknown is refused. Errors in simulation, approval or the store refuse.
+- **Default deny, fail closed.** Unknown is refused. Errors in simulation, approval, the store or the audit log refuse.
 - **Decide on bytes, not claims.** The agent's description of a call is never an input.
 - **Pure evaluation.** `evaluateIntent` and `evaluateEffects` have no I/O or clock, so policies are unit-testable and the same logic can later be compiled to on-chain checks.
 - **Budgets are reserved at signing time**, before broadcast. A signed transaction that is never mined still counts (conservative). Call `store.release(id)` only if you know it will never land.

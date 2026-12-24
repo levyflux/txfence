@@ -225,8 +225,8 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
     return charges
   }
 
-  async function log(record: Omit<AuditRecord, 'at' | 'account'>) {
-    await options.audit?.append({ at: new Date(now()).toISOString(), account: address, ...record })
+  async function log(record: Omit<AuditRecord, 'at' | 'account'>, signal?: AbortSignal) {
+    await options.audit?.append({ at: new Date(now()).toISOString(), account: address, ...record }, { signal })
   }
 
   /** Shared path for every signing method: decide, ask if needed, charge, sign, log. */
@@ -235,6 +235,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
     checked: CheckResult,
     isTx: boolean,
     sign: () => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
     const { intents, spends, simulation } = checked
     const findings = [...checked.findings]
@@ -283,7 +284,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
 
     try {
       const result = await sign()
-      await log({ method, intents, verdict: checked.verdict, findings, approval, outcome: 'signed', result: keccak256(result as `0x${string}`), ...(method === 'signTransaction' && identify(result as `0x${string}`)), simulation: sim })
+      await log({ method, intents, verdict: checked.verdict, findings, approval, outcome: 'signed', result: keccak256(result as `0x${string}`), ...(method === 'signTransaction' && identify(result as `0x${string}`)), simulation: sim }, signal)
       return result
     } catch (error: any) {
       await store.release(reserved.id)
@@ -309,7 +310,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
         const signed = await inner.signTransaction(tx)
         if (opts?.signal?.aborted) throw new Error('the caller stopped waiting, so the signature was dropped')
         return signed
-      })
+      }, opts?.signal)
     },
     async signTypedData(input) {
       const { td, sameDomain } = normalizeTypedData(input)

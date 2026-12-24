@@ -1,7 +1,7 @@
-import { appendFile, mkdir, readFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { open, readFile, type FileHandle } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import type { SimulatedApproval } from './evaluate.js'
+import { FileLock } from './lock.js'
 
 export const GENESIS = '0'.repeat(64)
 
@@ -49,47 +49,89 @@ export interface AuditEntry extends AuditRecord {
 }
 
 export interface AuditSink {
-  append(record: AuditRecord): Promise<AuditEntry>
+  /**
+   * Has to reject if the record was not kept. Then nobody gets the signature that it is about. `signal` is aborted if the
+   * caller has given up: a sink that had to wait should look at it before it keeps the record, and reject then as well.
+   */
+  append(record: AuditRecord, opts?: { signal?: AbortSignal }): Promise<AuditEntry>
   /** Every record whose `append` is done, also by other servers, with all its fields, oldest first. Amounts can be decimal strings. With it, the MCP server knows payments from before a restart. */
   read?(): Promise<AuditRecord[]>
+}
+
+/** The last line that is not empty in the first `end` bytes of a file, up to there. Reads from the end, so a long file takes no longer. */
+async function lastLine(file: FileHandle, end: number): Promise<string> {
+  for (let length = 65_536; ; length *= 4) {
+    const start = Math.max(0, end - length)
+    const { buffer, bytesRead } = await file.read(Buffer.alloc(end - start), 0, end - start, start)
+    const text = buffer.toString('utf8', 0, bytesRead)
+    const newline = text.trimEnd().lastIndexOf('\n')
+    if (newline >= 0 || start === 0) return text.slice(newline + 1)
+  }
 }
 
 /**
  * Append-only JSONL file where each line carries the hash of the previous one.
  * Editing, reordering or deleting a line breaks the chain, and `verifyAuditLog` reports where.
  * Anchor the latest hash somewhere you control (a commit, a chat message, a chain) to also detect truncation.
+ * Several processes on one machine can write to the same file. They take turns, with a lock next to it.
  */
 export class FileAuditLog implements AuditSink {
-  private tail: Promise<{ seq: number; hash: string }> | null = null
+  /** The last entry from here, and where it ends in the file. */
+  private last?: { seq: number; hash: string; line: string; end: number }
   private queue: Promise<unknown> = Promise.resolve()
-  constructor(private readonly path: string) {}
+  private readonly lock: FileLock
 
-  private async readTail() {
+  constructor(
+    private readonly path: string,
+    opts: { lockTimeoutMs?: number } = {},
+  ) {
+    this.lock = new FileLock(`${path}.lock`, 'audit log', opts.lockTimeoutMs ?? 5000)
+  }
+
+  append(record: AuditRecord, { signal }: { signal?: AbortSignal } = {}): Promise<AuditEntry> {
+    const next = this.queue.then(() => this.lock.hold(() => {
+      if (signal?.aborted) throw new Error('the caller stopped waiting, so the signature was dropped')
+      return this.add(record)
+    }))
+    this.queue = next.catch(() => {})
+    return next
+  }
+
+  /** Adds an entry after the last one in the file, whoever wrote that. All of it or nothing. */
+  private async add(record: AuditRecord): Promise<AuditEntry> {
+    const file = await open(this.path, 'a+')
     try {
-      const lines = (await readFile(this.path, 'utf8')).trim().split('\n').filter(Boolean)
-      if (!lines.length) return { seq: 0, hash: GENESIS }
-      const last = JSON.parse(lines[lines.length - 1]) as AuditEntry
-      return { seq: last.seq, hash: last.hash }
-    } catch (error: any) {
-      if (error?.code === 'ENOENT') return { seq: 0, hash: GENESIS }
-      throw error
+      const { size } = await file.stat()
+      const before = await lastLine(file, size)
+      const tail = this.parse(before)
+      // If somebody changed or removed the last entry from here, the next one still follows from it. So the chain breaks, and it shows.
+      const isIntact = !this.last || (await lastLine(file, this.last.end)) === this.last.line
+      const { seq, hash: prev } = isIntact ? tail : this.last!
+      const body = { ...record, seq: seq + 1, prev }
+      const entry: AuditEntry = { ...body, hash: sha256(canonical(body)) }
+      const line = `${canonical(entry)}\n`
+      const added = Buffer.from(before && !before.endsWith('\n') ? `\n${line}` : line)
+      try {
+        // In one go if the system can, because a server that is killed in between leaves half of the line. `appendFile` writes 512 KB at a time.
+        for (let done = 0; done < added.length; ) done += (await file.write(added, done)).bytesWritten
+      } catch (error) {
+        await file.truncate(size).catch(() => {}) // the disk can be full after half of the line
+        throw error
+      }
+      this.last = { seq: entry.seq, hash: entry.hash, line, end: size + added.length }
+      return entry
+    } finally {
+      await file.close()
     }
   }
 
-  append(record: AuditRecord): Promise<AuditEntry> {
-    const next = this.queue.then(async () => {
-      this.tail ??= this.readTail()
-      const { seq, hash: prev } = await this.tail
-      const body = { ...record, seq: seq + 1, prev }
-      const hash = sha256(canonical(body))
-      const entry: AuditEntry = { ...body, hash }
-      await mkdir(dirname(this.path), { recursive: true })
-      await appendFile(this.path, canonical(entry) + '\n')
-      this.tail = Promise.resolve({ seq: entry.seq, hash })
-      return entry
-    })
-    this.queue = next.catch(() => {})
-    return next
+  private parse(line: string): { seq: number; hash: string } {
+    if (!line.trim()) return { seq: 0, hash: GENESIS }
+    try {
+      const { seq, hash } = JSON.parse(line) as AuditEntry
+      if (Number.isSafeInteger(seq) && typeof hash === 'string') return { seq, hash }
+    } catch {} // cut off, for example because the power failed
+    throw new Error(`txfence: the last line of the audit log is not a whole entry (${this.path}). Nothing is signed until the owner has looked at it and removed it.`)
   }
 
   /** Does not check the hash chain: `verifyAuditLog` does. A last line that is cut off is left out. */
@@ -124,12 +166,23 @@ export class MemoryAuditLog implements AuditSink {
 
 export type VerifyResult = { ok: true; entries: number; head: string } | { ok: false; entries: number; brokenAt: number; reason: string }
 
+/** Whether every entry is intact, there only once, and follows from an earlier one, if not from the one before it. */
+function isForked(entries: AuditEntry[]): boolean {
+  const seqs = new Map([[GENESIS, 0]])
+  return entries.every(({ hash, ...body }) => {
+    const follows = !seqs.has(hash) && body.seq === seqs.get(body.prev)! + 1 && sha256(canonical(body)) === hash
+    seqs.set(hash, body.seq)
+    return follows
+  })
+}
+const FORKED = '. But every entry is intact and follows from an earlier one, as when several servers write to one log with txfence 0.1.3 or older'
+
 /** Recompute every hash and link. */
 export function verifyAuditEntries(entries: AuditEntry[]): VerifyResult {
   let prev = GENESIS
   for (let i = 0; i < entries.length; i++) {
     const { hash, ...body } = entries[i]
-    if (body.seq !== i + 1) return { ok: false, entries: entries.length, brokenAt: i + 1, reason: `expected seq ${i + 1}, found ${body.seq}` }
+    if (body.seq !== i + 1) return { ok: false, entries: entries.length, brokenAt: i + 1, reason: `expected seq ${i + 1}, found ${body.seq}${isForked(entries) ? FORKED : ''}` }
     if (body.prev !== prev) return { ok: false, entries: entries.length, brokenAt: i + 1, reason: 'previous-hash link does not match' }
     if (sha256(canonical(body)) !== hash) return { ok: false, entries: entries.length, brokenAt: i + 1, reason: 'entry was modified' }
     prev = hash

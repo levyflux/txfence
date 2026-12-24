@@ -218,8 +218,8 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
   const signed: AuditRecord[] = []
   const audit = {
     gap: options.audit?.read ? undefined : `This server has no audit log that it can read back, so it does not know what was signed before ${new Date().toISOString()} or by another server.`,
-    async append(record: AuditRecord) {
-      const entry = await options.audit?.append(record)
+    async append(record: AuditRecord, opts?: { signal?: AbortSignal }) {
+      const entry = await options.audit?.append(record, opts)
       if (audit.gap && record.outcome === 'signed') signed.push(record)
       return entry as AuditEntry // nobody looks at it here
     },

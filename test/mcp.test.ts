@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -11,7 +11,7 @@ import { createPublicClient, createWalletClient, defineChain, encodeAbiParameter
 import { privateKeyToAccount } from 'viem/accounts'
 import { anvil as knownAnvil } from 'viem/chains'
 import { createMcpServer, describeIntent, type McpOptions } from '../src/mcp.js'
-import { MemoryAuditLog, viemSimulator } from '../src/index.js'
+import { FileAuditLog, MemoryAuditLog, verifyAuditLog, viemSimulator } from '../src/index.js'
 
 // Local anvil only, with its public test keys.
 const hasAnvil = spawnSync('anvil', ['--version']).status === 0
@@ -105,6 +105,22 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     expect(refused.content[0].text).toContain('Refused by the wallet policy')
     expect(refused.structuredContent.findings.map((f: any) => f.code)).toContain('unknown-recipient')
     expect(await publicClient.getTransactionCount({ address: signer.address })).toBe(nonce)
+  })
+
+  it('sends nothing if the audit log is locked, says so, and pays once it is free', async () => {
+    const path = join(await mkdtemp(join(tmpdir(), 'txfence-locked-')), 'audit.jsonl')
+    await mkdir(`${path}.lock`)
+    await writeFile(join(`${path}.lock`, '1-0123456789abcdef-x'), '') // of a server in another container
+    const { call } = await connect({ audit: new FileAuditLog(path, { lockTimeoutMs: 200 }) })
+    const payment = { chainId: 31337, to: FRIEND, value: '5' }
+    const requests = vi.spyOn(globalThis, 'fetch')
+    expect(await call('send_transaction', payment)).toMatchObject({ isError: true, content: [{ text: `Nothing was sent: txfence: audit log is locked by another server (${path}.lock). The owner should stop that server if it hangs, or remove the lock if there is none.` }] })
+    expect(requests.mock.calls.filter(([, init]) => String(init?.body).includes('eth_sendRawTransaction'))).toEqual([])
+    requests.mockRestore()
+    expect((await call('wallet_info')).structuredContent.usage[0].left).toBe('5 eth')
+    await rm(`${path}.lock`, { recursive: true })
+    expect((await call('send_transaction', payment)).content[0].text).toMatch(/^Confirmed/)
+    expect(await verifyAuditLog(path)).toMatchObject({ ok: true, entries: 1 })
   })
 
   describe('when another transaction takes the place of a payment', () => {
@@ -570,6 +586,19 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       expect(audit.entries[0].error).toContain('stopped waiting')
       expect(requests).not.toHaveBeenCalled()
       requests.mockRestore()
+      expect((await call('wallet_info')).structuredContent.usage[0].left).toBe('5 eth')
+    })
+
+    it('does not count a payment if the client gives up while the audit log is locked', async () => {
+      const path = join(await mkdtemp(join(tmpdir(), 'txfence-locked-')), 'audit.jsonl'), audit = new FileAuditLog(path)
+      await mkdir(`${path}.lock`)
+      await writeFile(join(`${path}.lock`, '1-0123456789abcdef-x'), '') // of a server in another container
+      const append = vi.spyOn(audit, 'append')
+      const { call } = await connect({ audit })
+      await expect(call('send_transaction', { chainId: 31337, to: FRIEND, value: '5' }, { timeout: 500 })).rejects.toThrow('Request timed out')
+      expect(append).toHaveBeenCalledOnce()
+      await rm(`${path}.lock`, { recursive: true })
+      await expect.poll(async () => (await audit.read()).map((e) => [e.outcome, e.error])).toEqual([['error', expect.stringContaining('stopped waiting')]])
       expect((await call('wallet_info')).structuredContent.usage[0].left).toBe('5 eth')
     })
 

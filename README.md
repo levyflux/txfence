@@ -13,7 +13,7 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 - **Never exposed:** raw hash signing and EIP-7702 delegation. The guarded account cannot do either.
 - **MCP server included.** Any MCP agent (Claude, Cursor, your own) gets a guarded wallet with one config entry, and approvals pop up in the client for the person, not the model.
 
-> Status: early (0.1.x). 397 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
+> Status: early (0.1.x). 445 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
 ## Give an MCP agent a guarded wallet
 
@@ -63,6 +63,12 @@ Budgets and the hash-chained audit log live in `--state`. Check the log any time
 ```sh
 npx txfence verify-audit --state /path/to/.txfence
 ```
+
+Several servers on one computer can use the same `--state`, for example because Claude and Cursor have the same config. They share the budgets and take turns to write to the log. To run several wallets on one folder, give each server a `--scope NAME`: it then has budgets of its own.
+
+If an entry cannot be written to the log, for example because another server has kept it locked for 5 s, nobody gets the signature: the agent gets an error that says why, nothing is sent, and the budget is given back. If that fails as well, for example because the disk is full, the budget stays used.
+
+A server that was killed while it wrote to the log does not keep the others out. But they cannot always tell that it is gone, for example if it ran in a container, if the computer has another name since, or if another process has its number by now. Then stop all servers that use the folder, and remove the lock that the error names. After a server was killed while it changed the budgets, you always have to do that: until then nothing is signed, and the error says `budget store is locked`.
 
 Other flags: `--simulate` (check balance changes and approvals with `eth_simulateV1` before signing; the RPC must support it), `--approvals none`, `--scope NAME`, several `--rpc` for several chains.
 
@@ -216,6 +222,9 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 - `success` only means that the transaction did not fail. A few tokens refuse a transfer without failing.
 - When you use the library, errors from the node are those of viem, and their `message` has the RPC URL and the request, sometimes with the signed transaction. Do not pass it to a model. The MCP server does not. To hide the URL in findings and in the audit log, give it to `createFence` as `secretUrls`.
 - If two servers use the same key and get the same request at about the same time, both can confirm the one transaction that comes of it.
+- Servers that share a `--state` folder have to run on one computer, and the folder must not be on a network drive. For several computers, write a `BudgetStore` and an `AuditSink` that use a database.
+- `verify-audit` does not show everything that somebody with access to the file can do: add an entry at the end, which looks like one of another server; remove the last entries, if the servers that wrote them have stopped; or write the whole file anew while no server runs. So from time to time, copy the `head` that `verify-audit` prints to another place. If `verify-audit` says `ok` later, and the log still has an entry with this `hash`, nothing up to there was removed or changed.
+- After a power failure, the last entries of the log and the last changes to the budgets can be missing, although the payments were sent. txfence does not wait until the disk has them.
 - Network fees are not limited. When you use the library, the caller sets the gas fields; the MCP server does not accept them.
 - No price oracle: limits are per asset in base units, not in USD.
 - Off-chain enforcement only, for now. On-chain enforcement (see roadmap) is what protects you if the host itself is compromised.

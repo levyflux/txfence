@@ -29,7 +29,7 @@ import * as knownChains from 'viem/chains'
 import { getNodeError } from 'viem/utils'
 import { createFence, findPolicyDenied, type ApprovalRequest, type Approver, type Fence, type GuardOptions } from './guard.js'
 import { viemSimulator } from './simulate.js'
-import { describeApproval, findAsset, fmt, NATIVE_PLACEHOLDER, safeText, type Finding } from './evaluate.js'
+import { brief, describeApproval, findAsset, fmt, NATIVE_PLACEHOLDER, safeText, SHOWN, type Finding } from './evaluate.js'
 import { reason } from './reason.js'
 import { doubt, signedBy, statusOf, timeUp } from './status.js'
 import type { AuditEntry, AuditRecord } from './audit.js'
@@ -122,37 +122,37 @@ export function describeIntent(intent: Intent, assets: AssetRule[]): string {
 
 const reasons = (findings: Finding[]) => findings.filter((f) => f.verdict !== 'allow').map((f) => `- ${f.message}`).join('\n')
 
+/** A line for each of the first things, and how many more there are: nobody can check thousands of them. */
+const lines = (things: string[]) => [...things.slice(0, SHOWN).map((t) => `• ${t}`), ...(things.length > SHOWN ? [`• and ${things.length - SHOWN} more`] : [])]
+
 /** What the simulation cannot tell a person, as in the limits of the README. Without this, "nothing leaves" would sound like all is well. */
 const UNSEEN = 'The simulation reads only standard token events (ERC-20, ERC-721, ERC-1155, Permit2). It does not show a token that leaves without reporting it, like a wrapped coin when it is unwrapped, nor other rights this transaction may give, such as owning a contract.'
 
 /**
  * For the approval form of a transaction: what its simulation saw leave the wallet, a line per asset (per NFT or ERC-1155
- * token id), then what it lets others take later. The native coin comes first, then assets of the policy, then other
- * tokens in base units. Only what goes out: any token can claim to pay the wallet. A transaction that gets to a person
- * has been simulated, when the server simulates, unless that failed.
+ * token id), then what it lets others take later. The fence puts the native coin first, then assets of the policy, then other
+ * tokens, which are in base units. Only what goes out: any token can claim to pay the wallet. A transaction that gets to a
+ * person has been simulated, when the server simulates, unless that failed.
  */
 function outflows(req: ApprovalRequest, policy: Fence['policy']): string[] {
   const { simulation, intents: [intent] } = req
   if (!simulation) return ['The simulation failed, so it does not show what would leave the wallet.']
   if (simulation.reverted) return ['The simulation reverted, so it does not show what would leave the wallet.']
   const chain = ('chain' in intent && intent.chain) || ''
-  const lines = simulation.changes
+  const out = simulation.changes
     .filter((c) => c.diff < 0n)
     .map((c) => {
       const token = c.token.toLowerCase() === NATIVE_PLACEHOLDER ? undefined : (c.token.toLowerCase() as Address)
       const asset = findAsset(policy, chain, token)
       const amount = -c.diff
-      const text =
-        c.id === undefined
-          ? asset ? fmt(asset, amount) : `${amount} base unit${amount === 1n ? '' : 's'} of ${token ? `token ${token}` : 'the native coin'}`
-          : `${amount === 1n ? (asset?.id ?? `token ${token}`) : asset ? fmt(asset, amount) : `${amount} of token ${token}`} #${c.id}`
-      return { order: !token ? 0 : asset ? 1 : 2, text }
+      return c.id === undefined
+        ? asset ? fmt(asset, amount) : `${amount} base unit${amount === 1n ? '' : 's'} of ${token ? `token ${token}` : 'the native coin'}`
+        : `${amount === 1n ? (asset?.id ?? `token ${token}`) : asset ? fmt(asset, amount) : `${amount} of token ${token}`} #${c.id}`
     })
-    .sort((a, b) => a.order - b.order)
-  const leaving = [...lines.map((l) => `• ${l.text}`), ...(simulation.unreadable ?? []).map((token) => `• an amount of token ${token} that the simulation cannot read`)]
-  const given = (simulation.approvals ?? []).map((a) => `• ${describeApproval(a, findAsset(policy, chain, a.token.toLowerCase() as Address))}`)
+  const leaving = [...lines(out), ...lines((simulation.unreadable ?? []).map((token) => `an amount of token ${token} that the simulation cannot read`))]
+  const given = lines((simulation.approvals ?? []).map((a) => describeApproval(a, findAsset(policy, chain, a.token.toLowerCase() as Address))))
   return [
-    ...(leaving.length ? ['In a simulation, this leaves the wallet:', ...leaving] : ['In a simulation, nothing leaves the wallet but the network fee.']),
+    ...(leaving.length ? ['In a simulation, this leaves the wallet:', ...leaving] : simulation.nativeUnverified ? [] : ['In a simulation, nothing leaves the wallet but the network fee.']),
     ...(simulation.nativeUnverified ? ['The simulation may not show all native coin that leaves the wallet.'] : []),
     ...(given.length ? ['In a simulation, this lets others take from the wallet later:', ...given] : []),
     UNSEEN,
@@ -317,7 +317,7 @@ export function createMcpServer(options: McpOptions): { server: McpServer; fence
     async ({ chainId, to, value, data }) => {
       const result = await fence.check({ chainId, to: to as Address, value: value ? BigInt(value) : 0n, data: data as Hex | undefined })
       const summary = `${result.verdict === 'allow' ? 'Allowed' : result.verdict === 'ask' ? 'Needs human approval' : 'Refused'}: ${result.intents.map((i) => describeIntent(i, fence.policy.assets)).join('; ')}${result.verdict === 'allow' ? '' : `\n${reasons(result.findings)}`}`
-      return ok(summary, { verdict: result.verdict, intents: result.intents, findings: result.findings, simulation: result.simulation })
+      return ok(summary, { verdict: result.verdict, intents: result.intents, findings: result.findings, simulation: result.simulation && brief(result.simulation) })
     },
   )
 

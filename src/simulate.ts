@@ -1,4 +1,4 @@
-import { BaseError, bytesToHex, decodeAbiParameters, encodeFunctionData, isAddress, pad, parseAbi, TimeoutError, toEventSelector, zeroAddress, type Address, type Hex, type Log, type PublicClient } from 'viem'
+import { BaseError, bytesToHex, concat, decodeAbiParameters, encodeFunctionData, isAddress, pad, parseAbi, TimeoutError, toEventSelector, zeroAddress, type Address, type Hex, type Log, type PublicClient } from 'viem'
 import { MAX_UINT160, MAX_UINT256 } from './decode.js'
 import type { AssetChange, SimulatedApproval } from './evaluate.js'
 import { NATIVE_PLACEHOLDER } from './evaluate.js'
@@ -31,7 +31,7 @@ const TRANSFER_SINGLE = toEventSelector('TransferSingle(address,address,address,
 const TRANSFER_BATCH = toEventSelector('TransferBatch(address,address,address,uint256[],uint256[])')
 const APPROVAL = toEventSelector('Approval(address,address,uint256)')
 const APPROVAL_FOR_ALL = toEventSelector('ApprovalForAll(address,address,bool)')
-// Permit2: approve() and permit() set an allowance, lockdown() takes one back. Using an allowance up is not reported.
+// Permit2: approve() and permit() set an allowance, lockdown() takes one back. Using an allowance up is not reported (see `raised`).
 const PERMIT2_APPROVAL = toEventSelector('Approval(address,address,address,uint160,uint48)')
 const PERMIT2_PERMIT = toEventSelector('Permit(address,address,address,uint160,uint48,uint48)')
 const PERMIT2_LOCKDOWN = toEventSelector('Lockdown(address,address,address)')
@@ -41,6 +41,7 @@ const EVENTS = new Map<Hex, string>([
   [PERMIT2_APPROVAL, 'Permit2 Approval'], [PERMIT2_PERMIT, 'Permit2 Permit'], [PERMIT2_LOCKDOWN, 'Permit2 Lockdown'],
 ])
 const MAX_UINT48 = 2n ** 48n - 1n
+const seconds = (n: bigint) => Number(n > MAX_UINT48 ? MAX_UINT48 : n)
 const topicAddress = (topic: Hex) => `0x${topic.slice(26)}`.toLowerCase() as Address
 const wordAddress = (word: bigint) => `0x${word.toString(16).padStart(64, '0').slice(24)}` as Address
 /** The whole 32-byte words of log data, as numbers. */
@@ -48,10 +49,13 @@ const words = (data: Hex | undefined) => (data?.slice(2).match(/[0-9a-fA-F]{64}/
 
 type LogLike = Pick<Log, 'address' | 'topics' | 'data'>
 
-/** A person gets to see what comes of a log, so a node must not be able to put text there. */
+/**
+ * A person gets to see what comes of a log, so a node must not be able to put text there. The group in the pattern for the
+ * data does not capture: one that does throws at some megabytes, and then a contract could make the simulation fail.
+ */
 function wellFormed(log: LogLike, event: string): void {
   if (!isAddress(log.address, { strict: false })) throw new Error(`txfence: the address of a ${event} log is not an address`)
-  if (!log.topics.every((t) => /^0x[0-9a-fA-F]{64}$/.test(t)) || !/^0x([0-9a-fA-F]{2})*$/.test(log.data ?? '0x')) throw new Error(`txfence: a ${event} log is not in hex`)
+  if (!log.topics.every((t) => /^0x[0-9a-fA-F]{64}$/.test(t)) || !/^0x(?:[0-9a-fA-F]{2})*$/.test(log.data ?? '0x')) throw new Error(`txfence: a ${event} log is not in hex`)
 }
 
 /**
@@ -129,7 +133,8 @@ function erc1155(batch: boolean, data: Hex): [bigint, bigint][] | undefined {
  *   keeps only those that grew. A simulator of your own should do the same, or report them all.
  * - ERC-721 `Approval`, with the id as a fourth topic: one NFT, until it moves. `ApprovalForAll`: every NFT of the contract,
  *   ERC-721 or ERC-1155.
- * - Permit2 `Approval` and `Permit`: an allowance at Permit2.
+ * - Permit2 `Approval` and `Permit`: an allowance at Permit2, as given. Permit2 does not report when it is used up, so
+ *   `viemSimulator` reads what is left.
  * An amount it cannot read counts as the most that it could be.
  */
 export function approvalsFromLogs(account: Address, logs: LogLike[]): SimulatedApproval[] {
@@ -164,7 +169,7 @@ export function approvalsFromLogs(account: Address, logs: LogLike[]): SimulatedA
       set(`operator:${at}:${topicAddress(t2)}`, first !== 0n && { kind: 'operator', token: at, spender: topicAddress(t2) })
     } else if ((sig === PERMIT2_APPROVAL || sig === PERMIT2_PERMIT) && t3) {
       const [token, spender, amount] = [topicAddress(t2), topicAddress(t3), first ?? MAX_UINT160]
-      const expiration = Number(second === undefined || second > MAX_UINT48 ? MAX_UINT48 : second)
+      const expiration = seconds(second ?? MAX_UINT48)
       set(`permit2:${at}:${token}:${spender}`, amount > 0n && { kind: 'permit2', token, spender, amount, expiration, permit2: at })
     }
   }
@@ -195,16 +200,16 @@ function nativeGap(account: Address, to: Address, value: bigint, logs: Log[], ch
   if (value > 0n && !logs.some((log) => isCallValue(log, account, to, value))) return 'node did not trace native transfers (no log of the native coin of the call)'
   const [start, end] = [balanceFrom(before), balanceFrom(after)]
   if (start === undefined || end === undefined) return 'node did not return the balance of the account (stateOverrides unsupported)'
-  // A node may also log only some native transfers, or log some that did not happen, and code of the account can send its
-  // coin in a call without value. So all that left the balance must be in the logs. Coin that comes in unlogged only makes
-  // the account look poorer.
+  // A node may also log only some native transfers, or log some that did not happen (anvil 1.7.1 logs the coin of a call
+  // that fails, and none of SELFDESTRUCT), and code of the account can send its coin in a call without value. So all that
+  // left the balance must be in the logs. Coin that comes in unlogged only makes the account look poorer.
   const logged = changes.find((c) => c.token === NATIVE_PLACEHOLDER)?.diff ?? 0n
   if (end - start < logged) return 'node did not trace native transfers (more left the account than it logged)'
 }
 
 /**
  * Simulates with `eth_simulateV1` and `traceTransfers`, then reads the account's net transfers and the approvals it gives.
- * If the account gives an ERC-20 approval, it simulates once more, on the same block, to read allowances (see `raised`).
+ * If the account gives an ERC-20 or Permit2 allowance, it simulates once more, on the same block, to read it (see `raised`).
  * Works on geth ≥ 1.14, reth and anvil. If the node lacks eth_simulateV1, `simulate` throws and the
  * policy's `simulation.onUnavailable` decides (deny by default). The result has `nativeUnverified` if the logs may not
  * show all native coin that left the account: if the call sends native coin and the node does not log that coin going
@@ -275,25 +280,49 @@ const blockOf = (block?: SimulatedBlock) => (block?.number == null ? undefined :
 const baseOf = (block?: SimulatedBlock) =>
   block?.number == null ? undefined : !block.parentHash || /^0x0*$/.test(block.parentHash) ? block.number : block.number - 1n
 const ALLOWANCE = parseAbi(['function allowance(address owner, address spender) view returns (uint256)'])
+const PERMIT2_ALLOWANCE = parseAbi(['function allowance(address owner, address token, address spender) view returns (uint160 amount, uint48 expiration, uint48 nonce)'])
+/** No honest transaction gives nearly as many allowances. A contract that reports more should not make the node read them all. */
+const MOST_READS = 100
+/**
+ * Code that makes a STATICCALL to the address in the first word of its calldata, with the rest as data, and returns or reverts
+ * as that does. So a contract that is asked for an allowance cannot change anything. With an ordinary call, it could use up
+ * an allowance that the transaction gave it at another token before that one is read, and nothing would seem to be left.
+ * PUSH1 32, CALLDATASIZE, SUB, DUP1, PUSH1 32, PUSH1 0, CALLDATACOPY; PUSH1 0, PUSH1 0, DUP3, PUSH1 0, PUSH1 0, CALLDATALOAD,
+ * GAS, STATICCALL; RETURNDATASIZE, PUSH1 0, PUSH1 0, RETURNDATACOPY; RETURNDATASIZE, PUSH1 0, DUP3, PUSH1 36, JUMPI, REVERT,
+ * JUMPDEST, RETURN.
+ */
+const READ_ONLY = '0x60203603806020600037600060008260006000355afa3d600060003e3d600082602457fd5bf3' as Hex
 const sameLogs = (a: LogLike[], b: LogLike[]) =>
   a.length === b.length && a.every((log, i) => log.address.toLowerCase() === b[i].address.toLowerCase() && log.data === b[i].data && log.topics.join() === b[i].topics.join())
 
 /**
- * Keeps the ERC-20 allowances that the transaction raised, at what they are after it. Many tokens report Approval also when
- * transferFrom uses an allowance up, so this simulates the transaction again between reads of each allowance. An allowance
- * that it cannot read is kept as reported. All are kept if this second simulation fails, or if the transaction does not
- * report the same there: a contract may tell the two apart, but not change what it reports without being seen.
+ * Keeps the ERC-20 and Permit2 allowances that the transaction raised, at what they are after it. Many tokens report Approval
+ * also when transferFrom uses an allowance up, and Permit2 does not report that at all, so this simulates the transaction
+ * again between reads of each allowance. An allowance that it cannot read is kept as reported. All are kept if there are more
+ * than MOST_READS, if this second simulation fails, or if the transaction does not report the same there: a contract may tell
+ * the two apart, but not change what it reports without being seen.
  * The second simulation runs on the block of the first (`first`), so that a block landing between them changes nothing
  * that was there before. All are kept if the node does not say which block, or runs it on another one.
  */
 async function raised(client: PublicClient, tx: { account: Address; to: Address; value: bigint; data?: Hex }, first: SimulatedBlock | undefined, logs: Log[], approvals: SimulatedApproval[]): Promise<SimulatedApproval[]> {
-  const allowances = approvals.filter((a) => a.kind === 'allowance')
+  const allowances = approvals.filter((a) => a.kind === 'allowance' || a.kind === 'permit2')
   const base = baseOf(first)
-  if (!allowances.length || base === undefined) return approvals
-  const reads = allowances.map((a) => ({ account: tx.account, to: a.token, data: encodeFunctionData({ abi: ALLOWANCE, functionName: 'allowance', args: [tx.account, a.spender] }) }))
+  if (!allowances.length || allowances.length > MOST_READS || base === undefined) return approvals
+  const reader = bytesToHex(crypto.getRandomValues(new Uint8Array(20)))
+  const reads = allowances.map((a) => ({
+    to: reader,
+    data: a.kind === 'permit2'
+      ? concat([pad(a.permit2), encodeFunctionData({ abi: PERMIT2_ALLOWANCE, functionName: 'allowance', args: [tx.account, a.token, a.spender] })])
+      : concat([pad(a.token), encodeFunctionData({ abi: ALLOWANCE, functionName: 'allowance', args: [tx.account, a.spender] })]),
+  }))
   let block: SimulatedBlock | undefined
   try {
-    ;[block] = await client.simulateBlocks({ blockNumber: base, blocks: [{ calls: [...reads, tx, ...reads] as (typeof tx)[] }], traceTransfers: true, validation: false })
+    ;[block] = await client.simulateBlocks({
+      blockNumber: base,
+      blocks: [{ stateOverrides: [{ address: reader, code: READ_ONLY }], calls: [...reads, tx, ...reads] as (typeof tx)[] }],
+      traceTransfers: true,
+      validation: false,
+    })
   } catch {
     return approvals
   }
@@ -301,12 +330,15 @@ async function raised(client: PublicClient, tx: { account: Address; to: Address;
   const calls = (block?.calls ?? []) as SimulatedCall[]
   const again = calls[reads.length]
   if (!again || again.status !== 'success' || !sameLogs(again.logs ?? [], logs)) return approvals
-  const read = (call?: SimulatedCall) => (call?.status === 'success' && /^0x[0-9a-fA-F]{64}/.test(call.data ?? '') ? BigInt(call.data!.slice(0, 66)) : undefined)
-  return approvals.flatMap((approval) => {
-    const i = approval.kind === 'allowance' ? allowances.indexOf(approval) : -1
-    if (approval.kind !== 'allowance' || i < 0) return [approval]
-    const [was, is] = [read(calls[i]), read(calls[reads.length + 1 + i])]
+  const read = (call?: SimulatedCall) => (call?.status === 'success' && /^0x[0-9a-fA-F]{64}/.test(call.data ?? '') ? words(call.data) : [])
+  return approvals.flatMap((approval): SimulatedApproval[] => {
+    if (approval.kind !== 'allowance' && approval.kind !== 'permit2') return [approval]
+    const i = allowances.indexOf(approval)
+    const [[was, wasUntil], [is, until]] = [read(calls[i]), read(calls[reads.length + 1 + i])]
     if (was === undefined || is === undefined) return [approval]
-    return is > was ? [{ ...approval, amount: is }] : []
+    if (approval.kind === 'allowance') return is > was ? [{ ...approval, amount: is }] : []
+    if (wasUntil === undefined || until === undefined) return [approval]
+    // One at Permit2 ends. If it lasts longer than before, it was given anew, also if the amount is the same or less.
+    return is > 0n && (is > was || until > wasUntil) ? [{ ...approval, amount: is, expiration: seconds(until) }] : []
   })
 }

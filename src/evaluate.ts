@@ -32,6 +32,42 @@ export function combine(findings: Finding[], spends: Spend[] = []): Evaluation {
   return { verdict, findings, spends }
 }
 
+/**
+ * How many findings of one kind, and how many entries of a list in a simulation, a person, the agent and the audit log get.
+ * A contract can make a simulation show any number of them. All are checked, whatever is shown.
+ */
+export const SHOWN = 20
+
+/** At most SHOWN findings of each code, in the same order. One more of that code says how many others there are, with the strictest verdict among them. */
+export function fewer(findings: Finding[]): Finding[] {
+  const byCode = new Map<string, Finding[]>()
+  const kept = findings.filter((f) => {
+    const same = byCode.get(f.code) ?? []
+    byCode.set(f.code, same)
+    return same.push(f) <= SHOWN
+  })
+  for (const [code, same] of byCode) {
+    const others = same.slice(SHOWN)
+    if (others.length) kept.push({ code, verdict: combine(others).verdict, message: `and ${others.length} more like this (${code})` })
+  }
+  return kept
+}
+
+type Lists = { changes: unknown[]; approvals?: unknown[]; unreadable?: unknown[] }
+
+/** A simulation for the agent or the audit log: the first SHOWN of each list, and in `omitted` how many more there are. */
+export function brief<T extends Lists>(simulation: T): T & { omitted?: { [list in keyof Lists]?: number } } {
+  const short: Partial<Lists> = {}
+  const omitted: { [list in keyof Lists]?: number } = {}
+  for (const list of ['changes', 'approvals', 'unreadable'] as const) {
+    const all = simulation[list]
+    if (!all || all.length <= SHOWN) continue
+    short[list] = all.slice(0, SHOWN)
+    omitted[list] = all.length - SHOWN
+  }
+  return { ...simulation, ...short, ...(Object.keys(omitted).length ? { omitted } : {}) }
+}
+
 export function findAsset(policy: Policy, chain: string, token?: Address): AssetRule | undefined {
   const t = token?.toLowerCase()
   return policy.assets.find((a) => a.chain === chain && (t ? a.address === t : a.address === undefined))
@@ -45,6 +81,12 @@ const isRecipient = (policy: Policy, chain: string, address: Address) =>
 
 const findContract = (policy: Policy, chain: string, address: Address) =>
   policy.contracts.find((c) => c.chain === chain && c.address === address)
+
+/** The order in which tokens matter to the owner: the native coin, assets of the policy, contracts that it lists, then all others. */
+export const tokenOrder = (policy: Policy, chain: string, token: Address): number => {
+  const t = token.toLowerCase() as Address
+  return t === NATIVE_PLACEHOLDER ? 0 : findAsset(policy, chain, t) ? 1 : findContract(policy, chain, t) ? 2 : 3
+}
 
 const label = (policy: Policy, chain: string, address: Address) =>
   policy.recipients.find((r) => r.address === address && (!r.chain || r.chain === chain))?.label ??
@@ -290,7 +332,8 @@ export function evaluateEffects(policy: Policy, chain: string, changes: AssetCha
   for (const { token, out, ids } of outflows.values()) {
     const asset = findAsset(policy, chain, token)
     if (!asset) {
-      findings.push({ code: 'simulated-unknown-outflow', verdict: policy.onViolation.unknownAsset, message: `simulation shows ${out} of ${token ?? 'native coin'}${ids.length ? ` (id ${ids.join(', ')})` : ''} leaving the account, which is not an allowed asset` })
+      const which = ids.length ? ` (id ${ids.slice(0, SHOWN).join(', ')}${ids.length > SHOWN ? ` and ${ids.length - SHOWN} more` : ''})` : ''
+      findings.push({ code: 'simulated-unknown-outflow', verdict: policy.onViolation.unknownAsset, message: `simulation shows ${out} of ${token ?? 'native coin'}${which} leaving the account, which is not an allowed asset` })
       continue
     }
     const already = merged.get(asset.id) ?? 0n

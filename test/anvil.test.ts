@@ -238,6 +238,24 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
       expect(await viemSimulator(codeOnly).simulate(tx)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -value }], approvals: [], nativeUnverified: untracedCoin })
     })
 
+    // anvil 1.7.1, like reth before 2.9, logs the coin of a call before the call, and keeps that log if the call fails. It
+    // logs none that leaves by SELFDESTRUCT. A node that logs both as they are shows more leaving than the policy allows.
+    it.each([
+      // CALL(gas, CALLER, 1000 eth, 0, 0, 0, 0), which fails because it does not have them, CALL(gas, CALLER, 0, 0, 0, 0, 0), then stops.
+      ['a contract pretends to send it coin', `0x60006000600060007f${toHex(parseEther('1000'), { size: 32 }).slice(2)}335af15060006000600060006000335af15000`, delegated, value],
+      ['its code sends all of its coin with SELFDESTRUCT', '0x60006000600060006000335af15000', privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba'), 0n], // anvil account #5
+    ] as const)('does not let more than the policy allows leave when %s', async (_, code, account, sent) => {
+      const [CALLS, DESTROYS] = ['0x7777777777777777777777777777777777777778', '0x777777777777777777777777777777777777777a'] as Address[]
+      await publicClient.request({ method: 'anvil_setCode', params: [CALLS, code] } as any)
+      if (account !== delegated) {
+        await publicClient.request({ method: 'anvil_setCode', params: [DESTROYS, `0x73${FRIEND.slice(2)}ff`] } as any)
+        await publicClient.request({ method: 'anvil_setCode', params: [account.address, `0xef0100${DESTROYS.slice(2)}`] } as any)
+      }
+      const limited = { ...policy, assets: [{ ...policy.assets[0], perTx: parseEther('1').toString() }], recipients: [...policy.recipients, { address: CALLS }] }
+      const fence = createFence(account, { policy: limited, simulator: viemSimulator(publicClient) })
+      expect((await fence.check({ chainId: 31337, to: CALLS, value: sent })).verdict).toBe('deny')
+    })
+
     // To see this, the simulation reads the balance of the account before and after the call.
     it('reads the balance with code at a new address each time, which the call cannot know', async () => {
       const readers: string[] = []

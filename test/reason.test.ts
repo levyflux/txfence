@@ -112,6 +112,12 @@ describe('the reason of an error', () => {
     expect(reason(sending(new Error('')))).toMatch(/^An error occurred\./)
   })
 
+  // A later redaction with more URLs, as the fence does with the reasons that a simulator gives, then still finds all of a key.
+  it('cuts a long text before a word that the cut would go through', () => {
+    expect(redact(`${'a '.repeat(248)}${KEY} more`)).toBe(`${'a '.repeat(248)}…`)
+    expect(redact(`${'a '.repeat(249)}bc d`)).toBe(`${'a '.repeat(249)}bc…`)
+  })
+
   it('stays short and on one line', () => {
     const text = reason(http(`<html>\n${'word '.repeat(1000)}`, 502))
     expect(text).toMatch(/^<html> word .*… \(HTTP 502\)$/)

@@ -17,10 +17,11 @@ In scope:
 Out of scope (for the off-chain engine):
 - An attacker with code execution in the process holding the inner key. Run the inner signer in a separate process, KMS or HSM; on-chain enforcement is the defense for a compromised host.
 - Malicious RPC nodes lying in simulation. Simulation adds evidence; the static policy still applies.
+- Contracts that do something else on the chain than in a simulation. They can notice that they run in one, or change in between. The same applies.
 
 ## Decisions
 
-- **Default deny, fail closed.** Unknown is refused. Errors in simulation, approval or the store refuse.
+- **Default deny, fail closed.** Unknown is refused. Errors in simulation, approval, the store or the audit log refuse.
 - **Decide on bytes, not claims.** The agent's description of a call is never an input.
 - **Pure evaluation.** `evaluateIntent` and `evaluateEffects` have no I/O or clock, so policies are unit-testable and the same logic can later be compiled to on-chain checks.
 - **Budgets are reserved at signing time**, before broadcast. A signed transaction that is never mined still counts (conservative). Call `store.release(id)` only if you know it will never land.
@@ -32,4 +33,5 @@ Out of scope (for the off-chain engine):
 
 1. Done: MCP server (`txfence` bin) with approvals through MCP elicitation. Approval prompts go to the client UI, which the model cannot answer for the person; clients without elicitation are refused.
 2. Policy compiler: Zodiac Roles, ERC-7579 hooks and session policies, ERC-7715 permission requests. The off-chain engine stays as the fast, explainable first line.
-3. Simulated approval events, Solana, Redis/Postgres stores, OWS and custodial backends.
+3. Done: simulated approval events (ERC-20, ERC-721, ERC-1155, Permit2), and ERC-1155 transfers.
+4. Solana, Redis/Postgres stores, OWS and custodial backends.

@@ -52,8 +52,8 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
       }),
     })
   const native = (log: RawLog) => log.address.toLowerCase() === '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
-  /** Why a simulation cannot tell all native coin that leaves the account, on a node that does not log it. */
-  const untracedCoin = expect.stringMatching(/^node did not trace native transfers/)
+  /** Why a simulation cannot tell all native coin that leaves the account, on a node that does not log the native coin of the call. */
+  const untracedCoin = 'node did not trace native transfers (no log of the native coin of the call)'
   const codesOf = ({ findings }: { findings: { code: string }[] }) => findings.map((f) => f.code)
 
   it('sends an allowed transfer through a normal viem wallet client', async () => {
@@ -134,14 +134,14 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
     /** This node, but its simulations leave out the logs that `drop` picks, as nodes that ignore traceTransfers leave out those of native coin. */
     const without = (drop: (log: RawLog) => boolean) => tracing((logs) => logs.filter((log) => !drop(log)))
 
-    it('still cannot tell the native coin on a node that does not trace native transfers', async () => {
+    it('still cannot tell all native coin on a node that does not trace native transfers, but counts what left the balance', async () => {
+      const simulator = viemSimulator(without(native))
+      expect(await simulator.simulate({ account: inner.address, chainId: 31337, to: FRIEND, value })).toEqual({ reverted: false, changes: [{ token: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', diff: -value }], approvals: [], nativeUnverified: untracedCoin })
+      expect(await simulator.simulate({ account: inner.address, chainId: 31337, to: REFUND, value })).toEqual({ reverted: false, changes: [], approvals: [], nativeUnverified: untracedCoin })
       // A token leaving the wallet is no sign that the node logs native coin.
-      for (const to of [FRIEND, REFUND]) {
-        expect(await viemSimulator(without(native)).simulate({ account: inner.address, chainId: 31337, to, value })).toEqual({ reverted: false, changes: [], approvals: [], nativeUnverified: untracedCoin })
-      }
-      expect(await viemSimulator(without(native)).simulate({ account: inner.address, chainId: 31337, to: TAKER, value })).toEqual({ reverted: false, changes: [{ token: TAKER, diff: -20_000n }], approvals: [], nativeUnverified: untracedCoin })
+      expect(await simulator.simulate({ account: inner.address, chainId: 31337, to: TAKER, value })).toEqual({ reverted: false, changes: [{ token: TAKER, diff: -20_000n }], approvals: [], nativeUnverified: untracedCoin })
       // Without native coin in the call, there is nothing to log.
-      expect(await viemSimulator(without(native)).simulate({ account: inner.address, chainId: 31337, to: FRIEND, value: 0n })).toEqual({ reverted: false, changes: [], approvals: [] })
+      expect(await simulator.simulate({ account: inner.address, chainId: 31337, to: FRIEND, value: 0n })).toEqual({ reverted: false, changes: [], approvals: [] })
     })
 
     // Before, the simulation failed, and with onUnavailable: allow nothing checked the token that left.
@@ -153,10 +153,10 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
       expect(await createFence(inner, { policy: lenient, simulator }).check({ chainId: 31337, to: TAKER, value })).toMatchObject({ verdict: 'deny', findings: [{ code: 'simulated-unknown-outflow' }] })
     })
 
-    // The coin that comes back alone would look like a gain.
+    // The coin that comes back alone would look like a gain, but the balance shows that none came in.
     it('cannot tell it either if the node logs the coin that comes back, but not the coin that leaves the account', async () => {
       const leaving = (log: RawLog) => native(log) && BigInt(log.topics[1]) === BigInt(inner.address)
-      expect(await viemSimulator(without(leaving)).simulate({ account: inner.address, chainId: 31337, to: REFUND, value })).toEqual({ reverted: false, changes: [{ token: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', diff: value }], approvals: [], nativeUnverified: untracedCoin })
+      expect(await viemSimulator(without(leaving)).simulate({ account: inner.address, chainId: 31337, to: REFUND, value })).toEqual({ reverted: false, changes: [], approvals: [], nativeUnverified: untracedCoin })
     })
   })
 
@@ -202,28 +202,28 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
     })
 
     // Before, the simulation showed only the 0.6 eth that the code sends, and the transaction was allowed.
-    it('cannot tell all native coin on a node that does not log the native coin of the call itself', async () => {
-      expect(await simulate(codeOnly, value)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -value }], approvals: [], nativeUnverified: 'node did not trace native transfers (no log of the native coin of the call)' })
-      expect(await check(codeOnly, '1', value)).toEqual({ verdict: 'deny', codes: ['simulation-unavailable'] })
+    it('cannot tell all native coin on a node that does not log the native coin of the call itself, but counts what left the balance', async () => {
+      expect(await simulate(codeOnly, value)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -2n * value }], approvals: [], nativeUnverified: untracedCoin })
+      expect(await check(codeOnly, '1', value)).toEqual({ verdict: 'deny', codes: ['simulation-unavailable', 'over-per-tx'] })
     })
 
     // Before, the simulation showed nothing leaving, and the transaction was allowed.
-    it('cannot tell it on a node that does not trace native transfers, also for a call without native coin', async () => {
-      expect(await simulate(untraced, 0n)).toEqual({ reverted: false, changes: [], approvals: [], nativeUnverified: 'node did not trace native transfers (more left the account than it logged)' })
-      expect(await check(untraced, '0.5', 0n)).toEqual({ verdict: 'deny', codes: ['simulation-unavailable'] })
+    it('counts what left the balance on a node that does not trace native transfers, also for a call without native coin', async () => {
+      expect(await simulate(untraced, 0n)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -value }], approvals: [] })
+      expect(await check(untraced, '0.5', 0n)).toEqual({ verdict: 'deny', codes: ['over-per-tx'] })
+      expect(await check(untraced, '1', 0n)).toEqual({ verdict: 'allow', codes: [] })
     })
 
     // Before, the simulation showed only the native coin of the call, or nothing, and the transaction was allowed.
-    it('cannot tell it on a node that logs the native coin of the call itself, but none that code sends', async () => {
-      const unlogged = 'node did not trace native transfers (more left the account than it logged)'
-      expect(await simulate(callOnly, value)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -value }], approvals: [], nativeUnverified: unlogged })
-      expect(await check(callOnly, '1', value)).toEqual({ verdict: 'deny', codes: ['simulation-unavailable'] })
-      expect(await simulate(callOnly, 0n)).toEqual({ reverted: false, changes: [], approvals: [], nativeUnverified: unlogged })
-      expect(await check(callOnly, '0.5', 0n)).toEqual({ verdict: 'deny', codes: ['simulation-unavailable'] })
+    it('counts what left the balance on a node that logs the native coin of the call itself, but none that code sends', async () => {
+      expect(await simulate(callOnly, value)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -2n * value }], approvals: [] })
+      expect(await check(callOnly, '1', value)).toEqual({ verdict: 'deny', codes: ['over-per-tx'] })
+      expect(await simulate(callOnly, 0n)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -value }], approvals: [] })
+      expect(await check(callOnly, '0.5', 0n)).toEqual({ verdict: 'deny', codes: ['over-per-tx'] })
     })
 
-    // The log that the code writes then looks like the log of the call itself.
-    it('cannot tell it on a node that does not log the native coin of the call, also when the code sends the same coin to the same address', async () => {
+    // The log that the code writes then looks like the log of the call itself, but the balance shows all that left.
+    it('counts all that left on a node that does not log the native coin of the call, also when the code sends the same coin to the same address', async () => {
       const twice = privateKeyToAccount('0x47e179ec197488593b187f80a00eb0da91f1b9d0b13f8733639f19c30a34926a') // anvil account #4
       // Its code sends 0.6 eth to whoever called the account: CALL(gas, CALLER, 0.6 eth, 0, 0, 0, 0), then stops.
       const PAYS_CALLER = '0x7777777777777777777777777777777777777773' as Address
@@ -235,8 +235,9 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
       await publicClient.request({ method: 'anvil_setCode', params: [twice.address, `0xef0100${PAYS_CALLER.slice(2)}`] } as any)
       const tx = { account: twice.address, chainId: 31337, to: ONCE, value }
       expect(await viemSimulator(publicClient).simulate(tx)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -2n * value }], approvals: [] })
-      expect(await viemSimulator(codeOnly).simulate(tx)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -value }], approvals: [], nativeUnverified: untracedCoin })
+      expect(await viemSimulator(codeOnly).simulate(tx)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -2n * value }], approvals: [] })
     })
+
 
     // anvil 1.7.1, like reth before 2.9, logs the coin of a call before the call, and keeps that log if the call fails. It
     // logs none that leaves by SELFDESTRUCT. A node that logs both as they are shows more leaving than the policy allows.
@@ -254,6 +255,42 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
       const limited = { ...policy, assets: [{ ...policy.assets[0], perTx: parseEther('1').toString() }], recipients: [...policy.recipients, { address: CALLS }] }
       const fence = createFence(account, { policy: limited, simulator: viemSimulator(publicClient) })
       expect((await fence.check({ chainId: 31337, to: CALLS, value: sent })).verdict).toBe('deny')
+    })
+
+    // A node may log coin leaving that did not leave, or not carry the state of one call to the next: then the logs are right.
+    it('counts the logs where they show more leaving than the balance', async () => {
+      // The read after the call sees the balance from before it.
+      const stateless = createPublicClient({
+        chain,
+        transport: custom({
+          async request({ method, params }) {
+            const result = await publicClient.request({ method, params } as any)
+            if (method !== 'eth_simulateV1') return result
+            return (result as any[]).map((block) => ({ ...block, calls: block.calls.map((c: any, i: number) => (i === 2 ? { ...c, returnData: block.calls[0].returnData } : c)) }))
+          },
+        }),
+      })
+      expect(await simulate(stateless, value)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -2n * value }], approvals: [] })
+      // Logs the native coin of the call twice.
+      const twice = tracing((logs) => [...logs, ...logs.filter(native).slice(0, 1)])
+      expect(await simulate(twice, value)).toEqual({ reverted: false, changes: [{ token: NATIVE, diff: -3n * value }], approvals: [] })
+    })
+
+    // On a chain whose native coin is also an ERC-20 token, such as Celo, a node logs a transfer of that token, but not the
+    // coin that leaves the balance with it. This contract imitates it: it reports 0.6 eth of its token going from the wallet
+    // that signed to FRIEND, and calls the account back, whose code sends 0.6 eth to FRIEND on a node that does not log it.
+    it('counts a token that is also the native coin as both, so both have to be allowed assets', async () => {
+      const NATIVE_TOKEN = '0x7777777777777777777777777777777777777778' as Address
+      const transfer = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
+      // MSTORE(0, 0.6 eth), LOG3(0, 32, Transfer, ORIGIN, FRIEND), CALL(gas, CALLER, 0, 0, 0, 0, 0), then stops.
+      await publicClient.request({ method: 'anvil_setCode', params: [NATIVE_TOKEN, `0x7f${toHex(value, { size: 32 }).slice(2)}60005273${FRIEND.slice(2)}327f${transfer}60206000a360006000600060006000335af15000`] } as any)
+      const tx = { chainId: 31337, to: NATIVE_TOKEN, value: 0n }
+      expect(await viemSimulator(untraced).simulate({ ...tx, account: delegated.address })).toEqual({ reverted: false, changes: [{ token: NATIVE_TOKEN.toLowerCase(), diff: -value }, { token: NATIVE, diff: -value }], approvals: [] })
+      const token = { id: 'celo', chain: 'eip155:31337', address: NATIVE_TOKEN, decimals: 18, perTx: parseEther('1').toString() }
+      const both = { ...policy, assets: [...policy.assets, token], recipients: [...policy.recipients, { address: NATIVE_TOKEN }] }
+      const fence = (assets: (typeof both)['assets']) => createFence(delegated, { policy: { ...both, assets }, simulator: viemSimulator(untraced) })
+      expect(await fence(both.assets).check(tx)).toMatchObject({ verdict: 'allow', findings: [] })
+      expect(codesOf(await fence([token]).check(tx))).toEqual(['simulated-unknown-outflow'])
     })
 
     // To see this, the simulation reads the balance of the account before and after the call.
@@ -296,14 +333,35 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
       expect(reverted.nativeUnverified).toBeUndefined()
     })
 
+    // If the call leaves enough gas to start the read after it, but not to end it, geth and reth answer that the read failed.
+    it('cannot tell all native coin if a read fails, and does not blame state overrides for it', async () => {
+      const starved = createPublicClient({
+        chain,
+        transport: custom({
+          async request({ method, params }) {
+            const result = await publicClient.request({ method, params } as any)
+            if (method !== 'eth_simulateV1') return result
+            return (result as any[]).map((block) => ({ ...block, calls: block.calls.map((c: any, i: number) => (i === 2 ? { ...c, status: '0x0', returnData: '0x', logs: [], error: { code: -32015, message: 'out of gas' } } : c)) }))
+          },
+        }),
+      })
+      expect(await viemSimulator(starved).simulate({ account: inner.address, chainId: 31337, to: FRIEND, value })).toEqual({
+        reverted: false,
+        changes: [{ token: NATIVE, diff: -value }],
+        approvals: [],
+        nativeUnverified: 'node did not return the balance of the account (a read failed, as when the call leaves too little gas for the read after it)',
+      })
+    })
+
     // Nodes like geth and reth give a call without a gas limit all the gas left in the block. If the call uses it all, none
     // is left for the read after it, and the node turns down the whole simulation. anvil does not, so this node imitates it.
     describe('on a node that turns down the reads of the balance', () => {
       // Reports 20000 of its own token going from the wallet that signed to itself: LOG3(Transfer, ORIGIN, ADDRESS), then stops.
       const TAKES = '0x7777777777777777777777777777777777777777' as Address
-      const REVERTS = '0x7777777777777777777777777777777777777775' as Address // as above
+      const REVERTS = '0x7777777777777777777777777777777777777775' as Address // PUSH1 0, PUSH1 0, REVERT, as above
       beforeAll(async () => {
         await publicClient.request({ method: 'anvil_setCode', params: [TAKES, '0x614e2060005230327fddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef60206000a300'] } as any)
+        await publicClient.request({ method: 'anvil_setCode', params: [REVERTS, '0x60006000fd'] } as any)
       })
       /** Turns down a simulation with the reads, and also the call alone if `alone`. Counts the simulations that it gets. */
       const turnsDown = (alone = false, error: Error = Object.assign(new Error('intrinsic gas too low: have 0, want 21000'), { code: -38013 })) => {
@@ -325,7 +383,9 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
         })
         return { client, asked }
       }
-      const turnedDown = 'node turned down the reads of the balance around the call: The amount of gas provided for the transaction is too low.'
+      const turnedDown = 'node turned down the reads of the balance around the call: intrinsic gas too low: have 0, want 21000'
+      /** The error and what caused it. */
+      const causes = (error: any): unknown[] => (error ? [error, ...causes(error.cause)] : [])
 
       it('simulates the call alone, as before, and cannot tell all native coin', async () => {
         const { client, asked } = turnsDown()
@@ -337,7 +397,7 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
         expect(reverted.nativeUnverified).toBeUndefined()
       })
 
-      // Before, the simulation failed, and with onUnavailable: allow nothing checked the token that left.
+      // Without the call alone, a transaction could make the simulation fail, and with onUnavailable: allow, nothing would check the token that left.
       it('lets the policy decide about the native coin, and still checks what else leaves', async () => {
         const recipients = [...policy.recipients, { address: TAKES }]
         const simulator = viemSimulator(turnsDown().client)
@@ -346,13 +406,45 @@ describe.skipIf(!hasAnvil)('against a local anvil node', () => {
         expect(await createFence(inner, { policy: lenient, simulator }).check({ chainId: 31337, to: TAKES, value: 0n })).toMatchObject({ verdict: 'deny', findings: [{ code: 'simulated-unknown-outflow' }] })
       })
 
-      it('fails the simulation if the node turns down the call alone too, and does not ask again if it did not answer in time', async () => {
+      it('fails the simulation if the node turns down the call alone too', async () => {
         const both = turnsDown(true)
         await expect(viemSimulator(both.client).simulate({ account: inner.address, chainId: 31337, to: FRIEND, value })).rejects.toThrow('intrinsic gas too low')
         expect(both.asked).toEqual([3, 1])
-        const slow = turnsDown(true, new TimeoutError({ body: {}, url: 'http://127.0.0.1' }))
-        await expect(viemSimulator(slow.client).simulate({ account: inner.address, chainId: 31337, to: FRIEND, value })).rejects.toThrow(TimeoutError)
-        expect(slow.asked).toEqual([3])
+      })
+
+      // The call alone would fare no better: asking again would only make the agent wait longer.
+      it.each([
+        ['did not answer in time', new TimeoutError({ body: {}, url: 'http://127.0.0.1' })],
+        ['did not answer in time, in the words of another copy of viem', Object.assign(new Error('The request took too long to respond.'), { name: 'TimeoutError' })],
+        ['did not answer a gateway in time', Object.assign(new Error('Gateway Timeout'), { status: 504 })],
+        ['took too long to get the request', Object.assign(new Error('Request Timeout'), { status: 408 })],
+        ['does not serve eth_simulateV1', Object.assign(new Error('rpc method is not whitelisted'), { code: -32601 })],
+        ['does not support eth_simulateV1', Object.assign(new Error('method not supported'), { code: -32004 })],
+      ])('does not ask again if the node %s', async (_, error) => {
+        const { client, asked } = turnsDown(true, error)
+        const thrown = await viemSimulator(client).simulate({ account: inner.address, chainId: 31337, to: FRIEND, value }).catch((e) => e)
+        expect(causes(thrown)).toContain(error)
+        expect(asked).toEqual([3])
+      })
+
+      // A transaction can make the request with the reads too large for the node, but not the call alone.
+      it('asks again for other errors, also if the node finds the request too large', async () => {
+        const { client, asked } = turnsDown(false, Object.assign(new Error('Payload Too Large'), { status: 413 }))
+        expect(await viemSimulator(client).simulate({ account: inner.address, chainId: 31337, to: FRIEND, value })).toEqual({
+          reverted: false,
+          changes: [{ token: NATIVE, diff: -value }],
+          approvals: [],
+          nativeUnverified: 'node turned down the reads of the balance around the call: Payload Too Large (HTTP 413)',
+        })
+        expect(asked).toEqual([3, 1])
+      })
+
+      // As when the simulation fails, also without secretUrls.
+      it('hides the URL of the node in what the node said', async () => {
+        const url = 'https://node.example/v3/s3cr3tKEY0123456789'
+        const { client } = turnsDown(false, Object.assign(new Error('quota of project s3cr3tKEY0123456789 used up'), { code: 3, url }))
+        const { nativeUnverified } = await viemSimulator(client).simulate({ account: inner.address, chainId: 31337, to: FRIEND, value })
+        expect(nativeUnverified).toBe('node turned down the reads of the balance around the call: quota of project [hidden] used up')
       })
     })
 

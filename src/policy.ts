@@ -97,7 +97,10 @@ export const policySchema = z.object({
     .default({ unknownRecipient: 'deny', unknownContract: 'deny', unknownAsset: 'deny', overLimit: 'deny' }),
   simulation: z
     .object({
-      /** When a simulator is configured but cannot run (RPC error, unsupported method). */
+      /**
+       * When a simulator is configured but cannot run (RPC error, unsupported method). Also for native coin, when it cannot
+       * tell all that leaves the account: the rest of what it shows is still checked.
+       */
       onUnavailable: z.enum(['deny', 'ask', 'allow']).default('deny'),
       /** When the simulated transaction reverts. */
       onRevert: z.enum(['deny', 'ask', 'allow']).default('deny'),

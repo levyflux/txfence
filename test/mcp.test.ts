@@ -980,13 +980,14 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     })
 
     it.each([
-      ['ask', '0', '- simulation cannot tell all native coin that leaves the account: node did not trace native transfers (more left the account than it logged)'],
+      ['ask', '0', '- simulation cannot tell all native coin that leaves the account: node did not return the balance of the account (stateOverrides unsupported)'],
       ['allow', parseEther('0.6').toString(), '- Native value of 0.6 eth is above the approval threshold of 0.5 eth'],
     ] as const)('says when the simulation may not show all native coin that leaves (onUnavailable: %s)', async (onUnavailable, value, why) => {
-      // The balance of the wallet goes down by 1 wei more than the node logs.
+      // The node does not take state overrides, so the reads of the balance return nothing.
       const outflow = { address: USD, topics: [`0x${TRANSFER}`, `0x${word(BigInt(signer.address))}`, `0x${word(BigInt(SHOP))}`], data: `0x${word(20_000n)}` }
       const approval = { ...outflow, topics: [keccak256(toHex('Approval(address,address,uint256)')), ...outflow.topics.slice(1)], data: `0x${word(500n)}` }
-      simulationAnswers({ result: simulated({ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [outflow, approval] }, 2n, 1n) })
+      const unread = { status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [] }
+      simulationAnswers({ result: [{ calls: [unread, { ...unread, logs: [outflow, approval] }, unread] }] })
       const lines = (await form(SHOP, value, { policy: { ...shopping, simulation: { onRevert: 'ask', onUnavailable } } })).split('\n')
       expect(lines.slice(2)).toEqual([
         '',
@@ -1002,11 +1003,19 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
       ])
     })
 
-    // The balance of the wallet goes down by 1 wei, and the node logs nothing.
+    // The node logs nothing, and the reads of the balance return nothing either.
     it('does not say that nothing leaves the wallet when it cannot tell', async () => {
-      simulationAnswers({ result: simulated({ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [] }, 2n, 1n) })
+      const nothing = { status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [] }
+      simulationAnswers({ result: [{ calls: [nothing, nothing, nothing] }] })
       const lines = (await form(SHOP, '0', { policy: { ...shopping, simulation: { onRevert: 'ask', onUnavailable: 'ask' } } })).split('\n')
       expect(lines.slice(2, 6)).toEqual(['', 'The simulation may not show all native coin that leaves the wallet.', UNSEEN, ''])
+    })
+
+    it('lists native coin that left the balance of the wallet, also if the node did not log it', async () => {
+      const outflow = { address: USD, topics: [`0x${TRANSFER}`, `0x${word(BigInt(signer.address))}`, `0x${word(BigInt(SHOP))}`], data: `0x${word(20_000n)}` }
+      simulationAnswers({ result: simulated({ status: '0x1', returnData: '0x', gasUsed: '0x0', logs: [outflow] }, parseEther('2'), parseEther('1')) })
+      const lines = (await form(SHOP, '0')).split('\n')
+      expect(lines.slice(2)).toEqual(['', 'In a simulation, this leaves the wallet:', '• 1 eth', '• 200 usd', UNSEEN, '', 'The policy asks for your approval because:', '- Simulated outflow of 1 eth is above the approval threshold of 0.5 eth'])
     })
 
     it('does not let a node write lines of its own into the form', async () => {

@@ -13,7 +13,7 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 - **Never exposed:** raw hash signing and EIP-7702 delegation. The guarded account cannot do either.
 - **MCP server included.** Any MCP agent (Claude, Cursor, your own) gets a guarded wallet with one config entry, and approvals pop up in the client for the person, not the model.
 
-> Status: early (0.1.x). 448 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
+> Status: early (0.1.x). 470 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
 ## Give an MCP agent a guarded wallet
 
@@ -191,7 +191,7 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 | `rateLimits[]` | At most `maxTx` transactions per `seconds`. Signatures that pay (EIP-3009, Permit2 transfers) count too. |
 | `approvals.allowUnlimited` | Allow `type(uint256).max`-style approvals. Default `false`. |
 | `onViolation` | For unknown recipients, contracts and assets, and limit breaches: `deny` (default) or `ask` a human. |
-| `simulation` | When a simulator is configured: what to do if it is `onUnavailable` or the call `onRevert`. Default `deny`. |
+| `simulation` | When a simulator is configured: what to do if it is `onUnavailable` (also for native coin, if it cannot tell all that leaves the wallet) or the call `onRevert`. Default `deny`. |
 | `messages` | `personal` message signing (`deny` by default), listed EIP-712 `typedDataDomains`, and `otherTypedData`. Permits, Permit2 and EIP-3009 messages are always checked as approvals or payments; listing a domain never switches that off. |
 
 ## How a request is decided
@@ -210,7 +210,7 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 - txfence can only stop what goes through it. If the agent process can read the raw key, it can bypass the fence. Keep the key in a separate process, KMS or HSM.
 - Wallets that sign over JSON-RPC (`eth_sendTransaction` to a browser wallet) cannot be wrapped this way.
 - Simulation reads standard token events: transfers and approvals of ERC-20, ERC-721 and ERC-1155 tokens, and Permit2 allowances. It does not see a token that leaves without such an event, like a wrapped coin when it is unwrapped, nor other rights that a transaction may give, such as owning a contract that holds tokens. The approval form says so. An ERC-1155 transfer out of the wallet that it cannot read is decided by `simulation.onUnavailable`, and the rest is still checked.
-- Simulation depends on the node: it needs `eth_simulateV1` with `traceTransfers`. If the node lacks it, the policy decides (deny by default). It also needs state overrides, to read the balance of the wallet before and after the call. If the node does not take them, logs less native coin leaving than the balance shows, or turns down the reads (as when the call uses all the gas), the policy decides about the native coin as if the simulation had failed, and still checks the rest.
+- Simulation depends on the node: without `eth_simulateV1`, it fails and `onUnavailable` decides (deny by default). For native coin, it also reads the balance of the wallet before and after the call, with state overrides, and if more left the balance than the node logs as native transfers (`traceTransfers`), the balance counts. On a chain whose native coin is also an ERC-20 token, such as Celo, a transfer of that token therefore counts as both: list both in `assets`. If the node lacks state overrides, turns down the reads (as when the call uses all the gas it may), or does not log the native coin of the call itself, the policy decides about native coin as if the simulation had failed, and still checks the rest. Native coin that a node logs as EIP-7708 has it (from `0xffff…fffe`, as Sepolia nodes already do) is not read as native coin yet: it counts as an unknown token, so the policy refuses or asks about a transaction that sends native coin there.
 - Many tokens report an approval also when `transferFrom` uses an allowance up, and Permit2 reports nothing when one is used up. So `viemSimulator` simulates the transaction once more between reads of each allowance, which is one more request to the node, and leaves out those that did not grow. The second runs on the block of the first. If the node runs it on another block, or does not say which, or if there are more than 100 allowances, every one counts as given. So does an allowance it cannot read.
 - A contract can make a simulation show thousands of tokens and approvals. txfence checks all of them. But the approval form, the answers for the agent and the audit log have only the first 20 of each list and of each kind of reason, and say how many more there are. The native coin and the tokens in `assets` come before the others.
 - `simulation.onUnavailable: allow` is for a node that fails now and then. It does not protect you from a contract that has something to hide. Such a contract can make the simulation fail, for example with more logs than fit into one answer of the node, and the transaction is then decided by its calldata alone.

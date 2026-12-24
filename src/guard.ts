@@ -1,7 +1,7 @@
 import { bytesToHex, getTypesForEIP712Domain, keccak256, serializeTransaction, type Address, type LocalAccount, type SignableMessage, type TransactionSerializable } from 'viem'
 import { toAccount } from 'viem/accounts'
 import { decodeTransaction, decodeTypedDataAll, identify, type Intent } from './decode.js'
-import { brief, combine, evaluateApprovals, evaluateEffects, evaluateIntent, evaluateSignature, fewer, fmt, tokenOrder, type Finding, type Spend, type Verdict } from './evaluate.js'
+import { approvedAt, brief, combine, evaluateApprovals, evaluateEffects, evaluateIntent, evaluateSignature, fewer, fmt, tokenOrder, type Finding, type Spend, type Verdict } from './evaluate.js'
 import { parsePolicy, type Policy, type PolicyInput } from './policy.js'
 import { MemoryBudgetStore, type BudgetStore, type Charge } from './budget.js'
 import { reason, redact } from './reason.js'
@@ -12,6 +12,7 @@ export interface ApprovalRequest {
   method: 'signTransaction' | 'signTypedData' | 'signMessage'
   account: Address
   intents: Intent[]
+  /** As in `CheckResult`: at most 20 of each kind, and one more that counts the others. */
   findings: Finding[]
   /**
    * What the simulation of a transaction saw, as in `CheckResult`: net balance changes of this account, and what it lets
@@ -54,9 +55,23 @@ export function findPolicyDenied(error: unknown): PolicyDenied | undefined {
 }
 export const isPolicyDenied = (error: unknown) => findPolicyDenied(error) !== undefined
 
-/** Sorted by `order`, and as they were where that is the same. */
-const sorted = <T>(items: T[], order: (item: T) => number): T[] =>
-  items.map((item) => ({ item, at: order(item) })).sort((a, b) => a.at - b.at).map(({ item }) => item)
+/**
+ * Sorted by `order` of the contract that each item is about. Where that is the same, the first item of each contract comes
+ * before the second of any, so that many NFTs of one collection do not push another token out of the first ones.
+ */
+function sorted<T>(items: T[], about: (item: T) => Address, order: (contract: Address, item: T) => number): T[] {
+  const turns = new Map<string, number>()
+  return items
+    .map((item) => {
+      const contract = about(item).toLowerCase() as Address
+      const at = order(contract, item)
+      const turn = turns.get(`${at}:${contract}`) ?? 0
+      turns.set(`${at}:${contract}`, turn + 1)
+      return { item, at, turn }
+    })
+    .sort((a, b) => a.at - b.at || a.turn - b.turn)
+    .map(({ item }) => item)
+}
 
 /**
  * Deep copy taken before the first await, so the caller cannot change a request between the check and the
@@ -113,6 +128,7 @@ export interface GuardOptions {
 export interface CheckResult {
   verdict: Verdict
   intents: Intent[]
+  /** At most 20 of each kind (`code`), and one more that counts the others. `verdict` is that of all of them. */
   findings: Finding[]
   spends: Spend[]
   simulation?: SimulationResult
@@ -199,7 +215,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
         if (simulation.reverted && policy.simulation.onRevert !== 'allow') {
           findings.push({ code: 'simulation-reverted', verdict: policy.simulation.onRevert, message: `simulation reverted${simulation.revertReason ? `: ${simulation.revertReason}` : ''}` })
         }
-        if (simulation.unreadable) simulation = { ...simulation, unreadable: sorted(simulation.unreadable, order) }
+        if (simulation.unreadable) simulation = { ...simulation, unreadable: sorted(simulation.unreadable, (token) => token, order) }
         // What the simulation cannot tell is decided as if it had failed, but the rest is still checked.
         if (policy.simulation.onUnavailable !== 'allow') {
           if (simulation.nativeUnverified) {
@@ -209,12 +225,12 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
             findings.push({ code: 'simulation-unreadable', verdict: policy.simulation.onUnavailable, message: `simulation cannot read the tokens that ${token} logs leaving the account` })
           }
         }
-        simulation = { ...simulation, changes: sorted(simulation.changes, (c) => order(c.token) + (c.diff < 0n ? 0 : 4)) }
+        simulation = { ...simulation, changes: sorted(simulation.changes, (c) => c.token, (token, c) => order(token) + (c.diff < 0n ? 0 : 4)) }
         const effects = evaluateEffects(policy, chain, simulation.changes, spends)
         findings = findings.concat(effects.findings)
         spends = effects.spends
         if (simulation.approvals) {
-          simulation = { ...simulation, approvals: sorted(simulation.approvals, (a) => order(a.token)) }
+          simulation = { ...simulation, approvals: sorted(simulation.approvals, approvedAt, order) }
           findings = findings.concat(evaluateApprovals(policy, chain, simulation.approvals!, intents))
         }
       } catch (error: any) {

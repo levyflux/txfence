@@ -17,6 +17,7 @@ In scope:
 Out of scope (for the off-chain engine):
 - An attacker with code execution in the process holding the inner key. Run the inner signer in a separate process, KMS or HSM; on-chain enforcement is the defense for a compromised host.
 - Malicious RPC nodes lying in simulation. Simulation adds evidence; the static policy still applies.
+- Contracts that do something else on the chain than in a simulation. They can notice that they run in one, or change in between. The same applies.
 
 ## Decisions
 

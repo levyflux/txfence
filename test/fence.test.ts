@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { concat, encodeAbiParameters, encodeFunctionData, maxUint256, pad, parseAbi, parseEther, toEventSelector, toHex, zeroAddress, zeroHash, type Address, type Hex } from 'viem'
+import { concat, encodeAbiParameters, encodeFunctionData, getAddress, maxUint256, pad, parseAbi, parseEther, toEventSelector, toHex, zeroAddress, zeroHash, type Address, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -729,14 +729,14 @@ describe('reading allowances again, to tell one given from one used up', () => {
     const cases: [string, unknown, unknown, unknown[]][] = [
       ['used up', at(0n, 0n), at(0n, 99n), []],
       ['used in part', at(0n, 0n), at(300n, 99n), given(300n)],
-      ['more than before, for less time', at(100n, 999n), at(500n, 99n), given(500n)],
-      ['renewed, with the same amount', at(500n, 50n), at(500n, 99n), given(500n)],
-      ['renewed, with less', at(900n, 50n), at(500n, 99n), given(500n)],
-      ['what it was', at(500n, 99n), at(500n, 99n), []],
-      ['less than before', at(900n, 99n), at(500n, 99n), []],
+      ['more than before', at(100n, 99n), at(500n, 99n), given(500n)],
+      // What was there before does not matter: the transaction may have used it and then given it anew.
+      ['as much as before', at(500n, 99n), at(500n, 99n), given(500n)],
+      ['less than before', at(900n, 99n), at(500n, 99n), given(500n)],
+      ['unreadable before', failed, at(300n, 99n), given(300n)],
       ['without an end that is a time', at(0n, 0n), at(500n, 2n ** 200n), given(500n, 2 ** 48 - 1)],
-      ['unreadable before', failed, at(0n, 99n), given(500n)],
-      ['unreadable after', at(0n, 0n), ok(word(0n)), given(500n)],
+      ['unreadable after', at(0n, 0n), failed, given(500n)],
+      ['without an end after', at(0n, 0n), ok(word(0n)), given(500n)],
     ]
     for (const [what, was, is, expected] of cases) {
       const { simulator, asked } = node(logs, () => [was, ok('0x', logs), is])
@@ -778,6 +778,7 @@ describe('what a simulation sees the account give', () => {
   const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3' as Address
   const swap = () => tx({ to: ROUTER, data: encodeFunctionData({ abi: parseAbi(['function swap(address,uint256)']), functionName: 'swap', args: [USDC, 1n] }) })
   /** A simulation of a call that gives these approvals and makes these changes. */
+  const APES = `0x${'a9'.repeat(20)}` as Address // an NFT collection with letters in its address
   const giving = (approvals?: SimulatedApproval[], changes: { token: Address; id?: bigint; diff: bigint }[] = []): Simulator => ({
     simulate: async () => ({ reverted: false, changes, ...(approvals && { approvals }) }) as Awaited<ReturnType<Simulator['simulate']>>,
   })
@@ -939,6 +940,34 @@ describe('what a simulation sees the account give', () => {
       unreadable: simulation.unreadable.slice(0, 20),
       omitted: { changes: 44, approvals: 12, unreadable: 12 },
     })
+  })
+
+  it('does not let a contract hide an approval behind others that it only claims to be for the same token', async () => {
+    // Any contract can log an allowance like Permit2 does, for any token. Only one at Permit2 itself takes the place of its token.
+    const claimedBy = (permit2: Address): SimulatedApproval => ({ ...unlimitedPermit2, permit2 })
+    const given = [...others.map(claimedBy), claimedBy(ROUTER), allowance(ATTACKER, 7n), claimedBy(getAddress(PERMIT2))]
+    const { simulation, findings } = await setup({ simulator: giving(given) }).fence.check(swap())
+    expect(simulation!.approvals).toEqual([allowance(ATTACKER, 7n), claimedBy(getAddress(PERMIT2)), claimedBy(ROUTER), ...others.map(claimedBy)])
+    expect(findings.filter((f) => f.code === 'unknown-spender')[0].message).toContain('may spend up to 7 usdc')
+  })
+
+  it('does not let many NFTs of one collection hide another token of the policy', async () => {
+    const policy = policyWith((p) => { p.assets.push({ id: 'apes', chain: C, address: APES }) })
+    // Also if its address comes in two spellings.
+    const nfts = others.map((_, i) => ({ token: i % 2 ? getAddress(APES) : APES, id: BigInt(i), diff: -1n }))
+    const spent = { token: USDC, diff: -7n }
+    const taken = others.map((_, i): SimulatedApproval => ({ kind: 'nft', token: APES, spender: ATTACKER, id: BigInt(i) }))
+    const { simulation, findings } = await setup({ simulator: giving([...taken, allowance(ATTACKER, 7n)], [...nfts, spent]) }, policy).fence.check(swap())
+    expect(simulation!.changes).toEqual([nfts[0], spent, ...nfts.slice(1)])
+    expect(simulation!.approvals).toEqual([taken[0], allowance(ATTACKER, 7n), ...taken.slice(1)])
+    expect(findings[1].message).toContain('may spend up to 7 usdc')
+  })
+
+  it('does not let NFTs that come in push those of the same collection that leave behind others', async () => {
+    const policy = policyWith((p) => { p.assets.push({ id: 'nft', chain: C, address: NFT }, { id: 'apes', chain: C, address: APES }) })
+    const [comes, leaves, ape, ape2] = [{ token: NFT, id: 1n, diff: 1n }, { token: NFT, id: 2n, diff: -1n }, { token: APES, id: 3n, diff: -1n }, { token: APES, id: 4n, diff: -1n }]
+    const { simulation } = await setup({ simulator: giving([], [comes, leaves, ape, ape2]) }, policy).fence.check(swap())
+    expect(simulation!.changes).toEqual([leaves, ape, ape2, comes])
   })
 
   it('checks all entries of a long list', async () => {

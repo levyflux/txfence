@@ -341,11 +341,12 @@ const sameLogs = (a: LogLike[], b: LogLike[]) =>
   a.length === b.length && a.every((log, i) => log.address.toLowerCase() === b[i].address.toLowerCase() && log.data === b[i].data && log.topics.join() === b[i].topics.join())
 
 /**
- * Keeps the ERC-20 and Permit2 allowances that the transaction raised, at what they are after it. Many tokens report Approval
- * also when transferFrom uses an allowance up, and Permit2 does not report that at all, so this simulates the transaction
- * again between reads of each allowance. An allowance that it cannot read is kept as reported. All are kept if there are more
- * than MOST_READS, if this second simulation fails, or if the transaction does not report the same there: a contract may tell
- * the two apart, but not change what it reports without being seen.
+ * Keeps the allowances that the transaction gave, at what they are after it. Many tokens report Approval also when
+ * transferFrom uses an allowance up, so an ERC-20 allowance counts only if it is larger after the transaction than before.
+ * Permit2 reports only what is given, not what is used up, so there all that is left counts. To know, this simulates the
+ * transaction again between reads of each allowance. An allowance that it cannot read is kept as reported. All are kept if
+ * there are more than MOST_READS, if this second simulation fails, or if the transaction does not report the same there: a
+ * contract may tell the two apart, but not change what it reports without being seen.
  * The second simulation runs on the block of the first (`first`), so that a block landing between them changes nothing
  * that was there before. All are kept if the node does not say which block, or runs it on another one.
  */
@@ -379,11 +380,12 @@ async function raised(client: PublicClient, tx: { account: Address; to: Address;
   return approvals.flatMap((approval): SimulatedApproval[] => {
     if (approval.kind !== 'allowance' && approval.kind !== 'permit2') return [approval]
     const i = allowances.indexOf(approval)
-    const [[was, wasUntil], [is, until]] = [read(calls[i]), read(calls[reads.length + 1 + i])]
-    if (was === undefined || is === undefined) return [approval]
-    if (approval.kind === 'allowance') return is > was ? [{ ...approval, amount: is }] : []
-    if (wasUntil === undefined || until === undefined) return [approval]
-    // One at Permit2 ends. If it lasts longer than before, it was given anew, also if the amount is the same or less.
-    return is > 0n && (is > was || until > wasUntil) ? [{ ...approval, amount: is, expiration: seconds(until) }] : []
+    const [[was], [is, until]] = [read(calls[i]), read(calls[reads.length + 1 + i])]
+    if (approval.kind === 'allowance') {
+      if (was === undefined || is === undefined) return [approval]
+      return is > was ? [{ ...approval, amount: is }] : []
+    }
+    if (is === undefined || until === undefined) return [approval]
+    return is > 0n ? [{ ...approval, amount: is, expiration: seconds(until) }] : []
   })
 }

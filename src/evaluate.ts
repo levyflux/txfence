@@ -310,6 +310,14 @@ export type SimulatedApproval =
   | { kind: 'operator'; token: Address; spender: Address }
   | { kind: 'permit2'; token: Address; spender: Address; amount: bigint; expiration: number; permit2: Address }
 
+/** Where Permit2 is. */
+const PERMIT2 = '0x000000000022d473030f116ddee9f6b43ac78ba3'
+/**
+ * The contract that counts for the order of an approval: its token, also for one at Permit2. But any contract can log an
+ * allowance like Permit2 does, for any token. So one at another contract takes the place of that contract.
+ */
+export const approvedAt = (a: SimulatedApproval): Address => (a.kind === 'permit2' && a.permit2.toLowerCase() !== PERMIT2 ? a.permit2 : a.token)
+
 /**
  * Check simulated balance changes of the signing account.
  * Every outflow must be an allowed asset within its per-transaction limit, whatever the calldata claimed to do.

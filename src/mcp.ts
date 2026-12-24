@@ -126,7 +126,7 @@ const reasons = (findings: Finding[]) => findings.filter((f) => f.verdict !== 'a
 const lines = (things: string[]) => [...things.slice(0, SHOWN).map((t) => `• ${t}`), ...(things.length > SHOWN ? [`• and ${things.length - SHOWN} more`] : [])]
 
 /** What the simulation cannot tell a person, as in the limits of the README. Without this, "nothing leaves" would sound like all is well. */
-const UNSEEN = 'The simulation reads only standard token events (ERC-20, ERC-721, ERC-1155, Permit2). It does not show a token that leaves without reporting it, like a wrapped coin when it is unwrapped, nor other rights this transaction may give, such as owning a contract.'
+const UNSEEN = 'The simulation reads only standard token events (ERC-20, ERC-721, ERC-1155, Permit2). It does not show a token that leaves without reporting it, like a wrapped coin when it is unwrapped, nor other rights this transaction may give, such as owning a contract. On the chain, a contract can also do something else than in a simulation.'
 
 /**
  * For the approval form of a transaction: what its simulation saw leave the wallet, a line per asset (per NFT or ERC-1155

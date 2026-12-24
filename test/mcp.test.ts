@@ -863,7 +863,7 @@ describe.skipIf(!hasAnvil)('MCP server', () => {
     const FAUCET = '0x5555555555555555555555555555555555555557' as Address // only gives
     const selector = (signature: string) => keccak256(toHex(signature)).slice(0, 10) as Hex
     const pay = selector('pay()')
-    const UNSEEN = 'The simulation reads only standard token events (ERC-20, ERC-721, ERC-1155, Permit2). It does not show a token that leaves without reporting it, like a wrapped coin when it is unwrapped, nor other rights this transaction may give, such as owning a contract.'
+    const UNSEEN = 'The simulation reads only standard token events (ERC-20, ERC-721, ERC-1155, Permit2). It does not show a token that leaves without reporting it, like a wrapped coin when it is unwrapped, nor other rights this transaction may give, such as owning a contract. On the chain, a contract can also do something else than in a simulation.'
 
     // Contracts of a few bytes, put on the node as they are. The simulation reads the events that they report.
     const TRANSFER = 'ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'

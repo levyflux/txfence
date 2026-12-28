@@ -15,6 +15,8 @@ Agents that hold keys get talked into things: a crafted reply, an encoded prompt
 
 > Status: early (0.1.x). 342 tests, including a real anvil node and a real MCP client. APIs may change. Not audited.
 
+Security reports: see [SECURITY.md](SECURITY.md). Please do not open a public issue for a vulnerability.
+
 ## Give an MCP agent a guarded wallet
 
 Write a policy (start from [examples/policy.example.json](examples/policy.example.json)), then add the server to your MCP client:
@@ -224,6 +226,10 @@ Policies are JSON. Amounts are integer strings in base units; chains are [CAIP-2
 - Simulated approval detection; Solana.
 - Adapters: Open Wallet Standard policy executable, OKX Agentic Wallet and other custodial signers as backends.
 - Redis and Postgres budget stores for agents on several machines.
+
+## Security
+
+See [SECURITY.md](SECURITY.md).
 
 ## License
 

@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.4 (2026-12-29)
+
+Security release. Everyone on 0.1.3 or older should update.
 
 **Simulation did not see approvals, ERC-1155 tokens, or an NFT swapped for another of the same collection.** The simulation read only `Transfer` events. So a transaction could give an approval that no rule checked: for example a direct call to `approve(token, spender, amount, expiration)` of Permit2 (`0x87517c45`), a permit that a contract uses for you, or an approval function that a token names in its own way. With `onViolation.unknownContract` set to `ask`, a person approving such a call saw nothing of it. ERC-1155 tokens that left the wallet were not seen at all. And NFTs were counted per collection, so a call that took NFT 7 and gave back NFT 8 of the same collection looked like no change.
 

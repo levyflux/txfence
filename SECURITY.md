@@ -6,10 +6,10 @@ txfence sits in front of a signer. A mistake here can let an agent move funds th
 
 | Version | Supported |
 | --- | --- |
-| 0.1.3 | Yes |
-| 0.1.2 and older | No. Upgrade to 0.1.3. |
+| 0.1.4 | Yes |
+| 0.1.3 and older | No. Upgrade to 0.1.4. |
 
-0.1.2 and 0.1.3 were security releases. Check [CHANGELOG.md](CHANGELOG.md) and the [GitHub releases](https://github.com/levyflux/txfence/releases) before reporting a problem against an older tag.
+0.1.2, 0.1.3 and 0.1.4 were security releases. Check [CHANGELOG.md](CHANGELOG.md) and the [GitHub releases](https://github.com/levyflux/txfence/releases) before reporting a problem against an older tag.
 
 ## Reporting a vulnerability
 

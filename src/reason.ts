@@ -44,7 +44,18 @@ export function redact(text: string, urls: string[] = []): string {
     return secrets.reduce((rest, secret) => rest.replace(secret, '[hidden]'), text.slice(0, 300_000))
   }
   // If it fails, for example because a URL is too long to look for, that must not become the answer for a payment that may be out.
-  return safeText(attempt(clean, '[hidden]'), 500)
+  return cut(safeText(attempt(clean, '[hidden]'), Infinity), 500)
+}
+
+/**
+ * The text, cut to `max` characters, but not through a word: what is left of a secret that the cut goes through could not
+ * be found by a later redaction with more URLs, as the fence does with the reasons that a simulator gives.
+ */
+function cut(text: string, max: number): string {
+  if (text.length <= max) return text
+  const start = text.slice(0, max)
+  // Words as `parts` splits a URL into them. Up to 200 characters go, enough for a key, but not all of a text without spaces.
+  return `${/[\w-]/.test(text[max]) ? start.replace(/[\w-]{1,200}$/, '') : start}…`
 }
 
 /**

@@ -1,7 +1,7 @@
 import { bytesToHex, getTypesForEIP712Domain, keccak256, serializeTransaction, type Address, type LocalAccount, type SignableMessage, type TransactionSerializable } from 'viem'
 import { toAccount } from 'viem/accounts'
 import { decodeTransaction, decodeTypedDataAll, identify, type Intent } from './decode.js'
-import { combine, evaluateEffects, evaluateIntent, evaluateSignature, fmt, type Finding, type Spend, type Verdict } from './evaluate.js'
+import { approvedAt, brief, combine, evaluateApprovals, evaluateEffects, evaluateIntent, evaluateSignature, fewer, fmt, tokenOrder, type Finding, type Spend, type Verdict } from './evaluate.js'
 import { parsePolicy, type Policy, type PolicyInput } from './policy.js'
 import { MemoryBudgetStore, type BudgetStore, type Charge } from './budget.js'
 import { reason, redact } from './reason.js'
@@ -12,10 +12,13 @@ export interface ApprovalRequest {
   method: 'signTransaction' | 'signTypedData' | 'signMessage'
   account: Address
   intents: Intent[]
+  /** As in `CheckResult`: at most 20 of each kind, and one more that counts the others. */
   findings: Finding[]
   /**
-   * What the simulation of a transaction saw, as in `CheckResult`: net balance changes of this account. Missing for
-   * signatures, without a simulator, and if the simulator gave no result.
+   * What the simulation of a transaction saw, as in `CheckResult`: net balance changes of this account, and what it lets
+   * others take. Missing for signatures, without a simulator, and if the simulator gave no result. A contract can make these
+   * lists as long as it likes, so show a person the first entries and how many more there are. What leaves comes before what
+   * comes in, and the native coin and assets of the policy before other tokens.
    */
   simulation?: SimulationResult
 }
@@ -51,6 +54,24 @@ export function findPolicyDenied(error: unknown): PolicyDenied | undefined {
   return undefined
 }
 export const isPolicyDenied = (error: unknown) => findPolicyDenied(error) !== undefined
+
+/**
+ * Sorted by `order` of the contract that each item is about. Where that is the same, the first item of each contract comes
+ * before the second of any, so that many NFTs of one collection do not push another token out of the first ones.
+ */
+function sorted<T>(items: T[], about: (item: T) => Address, order: (contract: Address, item: T) => number): T[] {
+  const turns = new Map<string, number>()
+  return items
+    .map((item) => {
+      const contract = about(item).toLowerCase() as Address
+      const at = order(contract, item)
+      const turn = turns.get(`${at}:${contract}`) ?? 0
+      turns.set(`${at}:${contract}`, turn + 1)
+      return { item, at, turn }
+    })
+    .sort((a, b) => a.at - b.at || a.turn - b.turn)
+    .map(({ item }) => item)
+}
 
 /**
  * Deep copy taken before the first await, so the caller cannot change a request between the check and the
@@ -107,6 +128,7 @@ export interface GuardOptions {
 export interface CheckResult {
   verdict: Verdict
   intents: Intent[]
+  /** At most 20 of each kind (`code`), and one more that counts the others. `verdict` is that of all of them. */
   findings: Finding[]
   spends: Spend[]
   simulation?: SimulationResult
@@ -173,7 +195,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
     const intent = decodeTransaction({ chainId: tx.chainId, to: tx.to ?? null, value: tx.value, data: tx.data })
     const intents = [intent]
     const base = evaluateIntent(policy, intent, address)
-    const findings = [...base.findings]
+    let findings = [...base.findings]
     let spends = base.spends
     let simulation: SimulationResult | undefined
 
@@ -182,15 +204,35 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
     }
 
     if (options.simulator && tx.to && base.verdict !== 'deny') {
+      const chain = `eip155:${tx.chainId}`
+      // All that a simulation shows is checked. But a contract can make it show any number of tokens, and a person, the agent
+      // and the audit log get only the first ones. So those that matter most come first.
+      const order = (token: Address) => tokenOrder(policy, chain, token)
       try {
         simulation = await options.simulator.simulate({ account: address, chainId: Number(tx.chainId), to: tx.to, value: tx.value ?? 0n, data: tx.data })
         if (simulation.revertReason) simulation = { ...simulation, revertReason: redact(simulation.revertReason, options.secretUrls) }
+        if (simulation.nativeUnverified) simulation = { ...simulation, nativeUnverified: redact(simulation.nativeUnverified, options.secretUrls) }
         if (simulation.reverted && policy.simulation.onRevert !== 'allow') {
           findings.push({ code: 'simulation-reverted', verdict: policy.simulation.onRevert, message: `simulation reverted${simulation.revertReason ? `: ${simulation.revertReason}` : ''}` })
         }
-        const effects = evaluateEffects(policy, `eip155:${tx.chainId}`, simulation.changes, spends)
-        findings.push(...effects.findings)
+        if (simulation.unreadable) simulation = { ...simulation, unreadable: sorted(simulation.unreadable, (token) => token, order) }
+        // What the simulation cannot tell is decided as if it had failed, but the rest is still checked.
+        if (policy.simulation.onUnavailable !== 'allow') {
+          if (simulation.nativeUnverified) {
+            findings.push({ code: 'simulation-unavailable', verdict: policy.simulation.onUnavailable, message: `simulation cannot tell all native coin that leaves the account: ${simulation.nativeUnverified}` })
+          }
+          for (const token of simulation.unreadable ?? []) {
+            findings.push({ code: 'simulation-unreadable', verdict: policy.simulation.onUnavailable, message: `simulation cannot read the tokens that ${token} logs leaving the account` })
+          }
+        }
+        simulation = { ...simulation, changes: sorted(simulation.changes, (c) => c.token, (token, c) => order(token) + (c.diff < 0n ? 0 : 4)) }
+        const effects = evaluateEffects(policy, chain, simulation.changes, spends)
+        findings = findings.concat(effects.findings)
         spends = effects.spends
+        if (simulation.approvals) {
+          simulation = { ...simulation, approvals: sorted(simulation.approvals, approvedAt, order) }
+          findings = findings.concat(evaluateApprovals(policy, chain, simulation.approvals!, intents))
+        }
       } catch (error: any) {
         if (policy.simulation.onUnavailable !== 'allow') {
           findings.push({ code: 'simulation-unavailable', verdict: policy.simulation.onUnavailable, message: `simulation failed: ${reason(error, options.secretUrls)}` })
@@ -200,7 +242,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
 
     findings.push(...(await budgetFindings(spends, true)))
     const { verdict } = combine(findings)
-    return { verdict, intents, findings, spends, simulation }
+    return { verdict, intents, findings: fewer(findings), spends, simulation }
   }
 
   function chargesFor(spends: Spend[], isTx: boolean, overrideWindows: boolean): Charge[] {
@@ -214,8 +256,8 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
     return charges
   }
 
-  async function log(record: Omit<AuditRecord, 'at' | 'account'>) {
-    await options.audit?.append({ at: new Date(now()).toISOString(), account: address, ...record })
+  async function log(record: Omit<AuditRecord, 'at' | 'account'>, signal?: AbortSignal) {
+    await options.audit?.append({ at: new Date(now()).toISOString(), account: address, ...record }, { signal })
   }
 
   /** Shared path for every signing method: decide, ask if needed, charge, sign, log. */
@@ -224,11 +266,23 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
     checked: CheckResult,
     isTx: boolean,
     sign: () => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
     const { intents, spends, simulation } = checked
     const findings = [...checked.findings]
     let verdict = checked.verdict
-    const sim = simulation ? { ran: true, reverted: simulation.reverted, changes: simulation.changes.map((c) => ({ token: c.token, diff: c.diff })) } : undefined
+    const seen = simulation && brief(simulation)
+    const sim = seen
+      ? {
+          ran: true,
+          reverted: seen.reverted,
+          changes: seen.changes.map((c) => ({ token: c.token, ...(c.id !== undefined && { id: c.id }), diff: c.diff })),
+          ...(seen.approvals && { approvals: seen.approvals }),
+          ...(seen.unreadable && { unreadable: seen.unreadable }),
+          ...(seen.omitted && { omitted: seen.omitted }),
+          ...(seen.nativeUnverified && { nativeUnverified: seen.nativeUnverified }),
+        }
+      : undefined
     let approval: ApprovalResponse | undefined
 
     if (verdict === 'ask') {
@@ -263,7 +317,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
 
     try {
       const result = await sign()
-      await log({ method, intents, verdict: checked.verdict, findings, approval, outcome: 'signed', result: keccak256(result as `0x${string}`), ...(method === 'signTransaction' && identify(result as `0x${string}`)), simulation: sim })
+      await log({ method, intents, verdict: checked.verdict, findings, approval, outcome: 'signed', result: keccak256(result as `0x${string}`), ...(method === 'signTransaction' && identify(result as `0x${string}`)), simulation: sim }, signal)
       return result
     } catch (error: any) {
       await store.release(reserved.id)
@@ -289,7 +343,7 @@ export function createFence(inner: Signer, options: GuardOptions): Fence {
         const signed = await inner.signTransaction(tx)
         if (opts?.signal?.aborted) throw new Error('the caller stopped waiting, so the signature was dropped')
         return signed
-      })
+      }, opts?.signal)
     },
     async signTypedData(input) {
       const { td, sameDomain } = normalizeTypedData(input)
